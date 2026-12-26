@@ -1,0 +1,159 @@
+"""Local CPU checks and simulation launchers. No physical device backend."""
+import argparse
+import asyncio
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parent
+XR = ROOT / 'vendor/xr-harness'
+HEXA = ROOT / 'vendor/HexaShell'
+RAP = XR / 'rap-runtime/src'
+PINS = {
+    XR: '4156958d06ce5a6acf6c74662d5933430df7d534',
+    HEXA: '56444f0e59a9412d17a964624063c5040d7b53c6',
+}
+sys.path[:0] = [str(RAP), str(HEXA)]
+
+
+def check_sources():
+    if sys.version_info < (3, 11):
+        raise SystemExit('Use Python 3.11+')
+    for source, revision in PINS.items():
+        if not (source / '.git').exists():
+            raise SystemExit(f'Missing {source.name}. Run git submodule update --init --depth 1')
+        head = subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
+        if head != revision:
+            raise SystemExit(f'{source.name}: expected {revision}, found {head}')
+    for target in [RAP / 'rap/server.py', HEXA / 'hexashell/assets/fr3.urdf',
+                   XR / 'xr-brain/README.md', XR / 'xr-cerebellum/README.md']:
+        if not target.is_file():
+            raise SystemExit(f'Incomplete checkout: {target}')
+
+
+def pose_probe():
+    import numpy as np
+    from rap.adapters.pose import matrix
+    from rap.spatial_transform import quaternion_from_euler
+    from hexashell.geometry import homogeneous, rpy
+    from hexashell.real.franka.arm import Fr3, READY_Q
+    from hexashell.real.franka.planner import solve
+
+    angles = [0.2, -0.3, 0.4]
+    xyz = [0.4, -0.1, 0.35]
+    native = matrix([*xyz, *quaternion_from_euler(angles)])
+    ref = homogeneous(rpy(*angles), xyz)
+    np.testing.assert_allclose(native, ref, atol=1e-9)
+    # Synthetic nominal FR3 with stock gripper, never a Wuji calibration.
+    arm = Fr3()
+    target = arm.tcp(np.array(READY_Q))
+    target[2, 3] += 0.01
+    solution = solve(arm, target, np.array(READY_Q))
+    if not solution.reached or solution.problems or not arm.within_limits(solution.q):
+        raise RuntimeError(f'Offline IK failed: {solution}')
+    return {'pose_check': 'pass', 'fr3_ik_error_m': float(solution.pos_err)}
+
+
+async def observe(client, cameras):
+    from rap.protocol import rap_pb2 as pb
+    desc = await client.describe(timeout=15)
+    targets = [pb.TargetRef(instance_id=name, capability='rgb') for name in cameras]
+    stream = client.read(pb.ReadRequest(targets=targets), timeout=60)
+    try:
+        frame = await stream.read()
+        data = {s.target.instance_id: s.data for s in frame.samples}
+        if set(data) != set(cameras) or not all(b.startswith(b'\x89PNG') for b in data.values()):
+            raise RuntimeError('Missing or invalid RGB samples')
+        return {'capabilities': len(desc.capabilities),
+                'rgb_png_bytes': {name: len(blob) for name, blob in data.items()}}
+    finally:
+        stream.cancel()
+
+
+async def mock_probe():
+    from rap.adapters.mock import MockAdapter
+    from rap.client import Client
+    from rap.runtime import Runtime
+    from rap.server import start_server
+    mock = MockAdapter()
+    runtime = Runtime(mock.capabilities, mock, mock, devices=mock.devices)
+    server, port = await start_server(runtime, bind='127.0.0.1:0')
+    try:
+        async with Client(f'127.0.0.1:{port}') as client:
+            return await observe(client, ['camera'])
+    finally:
+        await server.stop(0)
+        await runtime.close()
+
+
+def twin_args(args, out):
+    root = Path(os.environ.get('ROBOTWIN_ROOT', '')).expanduser()
+    py = Path(os.environ.get('ROBOTWIN_PYTHON', '')).expanduser()
+    if not root.is_absolute() or not py.is_absolute() or not py.is_file():
+        raise SystemExit('Set absolute ROBOTWIN_ROOT and ROBOTWIN_PYTHON paths')
+    if not all(re.fullmatch('[A-Za-z0-9_]+', x) for x in [args.task, args.config]):
+        raise SystemExit('Use bare task/config names')
+    for file in ['envs/_base_task.py', f'envs/{args.task}.py',
+                 f'task_config/{args.config}.yml', 'task_config/_camera_config.yml',
+                 'task_config/_embodiment_config.yml']:
+        if not (root / file).is_file():
+            raise SystemExit(f'Missing RoboTwin file: {file}')
+    return [sys.executable, '-m', 'rap.server', '--adapter', 'robotwin',
+            '--bind', '127.0.0.1:50055', '--runtime-id', 'wuji-lab-sim',
+            '--output', str(out), '--robotwin-root', str(root), '--robotwin-python', str(py),
+            '--robotwin-task', args.task, '--robotwin-config', args.config,
+            '--robotwin-seed', str(args.seed), '--device', args.device]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    cmd = parser.add_subparsers(required=True, dest='action')
+    cmd.add_parser('check')
+    twin = cmd.add_parser('robotwin')
+    twin.add_argument('--task', default='beat_block_hammer')
+    twin.add_argument('--config', default='demo_clean')
+    twin.add_argument('--seed', type=int, default=0)
+    twin.add_argument('--device', default='cuda:0')
+    twin.add_argument('--dry-run', action='store_true')
+    twin.add_argument('--sim-write', action='store_true', help='Enable actions in RoboTwin only')
+    dex = cmd.add_parser('dex')
+    dex.add_argument('--task', choices=['hammer_nail', 'bimanual_photograph',
+                                      'bimanual_microwave_cook'], default='hammer_nail')
+    args = parser.parse_args()
+    check_sources()
+    if args.action == 'check':
+        report = {'mode': 'mock+offline', **asyncio.run(mock_probe()), **pose_probe()}
+        print(json.dumps(report, indent=2))
+        return
+    out = ROOT / 'runs' / f'{args.action}-{args.task}-{time.time_ns()}'
+    env = os.environ.copy()
+    if args.action == 'robotwin':
+        command = twin_args(args, out)
+        if not args.sim_write:
+            command.append('--read-only')
+        env['PYTHONPATH'] = str(RAP)
+        if args.dry_run:
+            print(json.dumps(command))
+            return
+        cwd = ROOT
+    else:
+        py = Path(env.get('DEX_PYTHON', '')).expanduser()
+        source = Path(env.get('DEXJOCO_X_ROOT', '')).expanduser()
+        if not py.is_absolute() or not py.is_file() or not source.is_absolute() or not source.is_dir():
+            raise SystemExit('Set DEX_PYTHON and source the DexJoCo-X env.sh first')
+        command = [str(py), '-I', 'scripts/setup/smoke_dexjoco_x.py',
+                   '--task', args.task, '--out', str(out)]
+        cwd = HEXA
+    out.mkdir(parents=True)
+    meta = {**vars(args), 'versions': {p.name: v for p, v in PINS.items()}}
+    (out / 'launch.json').write_text(json.dumps(meta, indent=2), encoding='utf8')
+    print(f'Run directory: {out}', flush=True)
+    raise SystemExit(subprocess.call(command, cwd=cwd, env=env))
+
+
+if __name__ == '__main__':
+    main()

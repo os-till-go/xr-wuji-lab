@@ -1,0 +1,1 @@
+run_id,platform,task,scene_id,seed,group,model_version,policy_version,first_success,final_success,first_failure,watcher_verdict,stop_confirmed,retry_eligible,retry_count,change_on_retry,human_intervention,total_s,first_action_s,control_p95_ms,video_ref,log_ref

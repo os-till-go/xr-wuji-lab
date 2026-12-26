@@ -1,0 +1,40 @@
+# XR Wuji Lab
+
+用 XR-Harness 验证机器人任务调度和结果判断，复用 HexaShell 的几何、FR3 运动学与灵巧手仿真工具。首个目标是让已有抓瓶策略在原执行环境中运行，逐步接入观察、判定和恢复。
+
+**当前可跑**　CPU 自检、RoboTwin 模拟设备启动器、DexJoCo-X 环境自检、旧部署只读盘点。两个模拟器需要各自的环境和资产。仓库没有内置抓瓶权重、真机控制入口或已打通的 XR→π0.5 执行器。
+
+## 在另一台 Linux 电脑开始
+
+```bash
+git clone https://github.com/os-till-go/xr-wuji-lab.git
+cd xr-wuji-lab
+git submodule update --init --depth 1
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python lab.py check
+python -m unittest discover -s tests -v
+```
+
+仅初始化两个一级子模块。如果服务器禁止按提交浅拉取，重试 `git submodule update --init`。GitHub 的 Download ZIP 不含子模块。已带两套源码和 Git 记录的离线包可以直接从创建虚拟环境开始。
+
+成功时会看到 `mock+offline`、非空 PNG、`pose_check: pass` 和 FR3 数值解误差。它们验证本机接口和数学运算。没有运行物理抓取。
+
+| 要做的事 | 入口 |
+|---|---|
+| 启动 XR 与 RoboTwin，或复现灵巧手仿真 | [仿真操作说明](docs/SIMULATION.md) |
+| 在旧机器查找训练和部署资产 | [交接清单及现场 Codex 指令](docs/HANDOFF.md) |
+| 了解系统设计、收集证据、设计对照 | [XR-Harness × π0.5 公开方案](docs/PLAN.md) |
+| 记录单次实验 | [CSV 空表](docs/runs.csv)，复制到本地 runs/ 后填写 |
+
+## 模块与版本
+
+| 上游模块 | 本仓库的用法 |
+|---|---|
+| [XR-Harness · 4156958d](https://github.com/X-Square-Robot/xr-harness/tree/4156958d06ce5a6acf6c74662d5933430df7d534) | `vendor/xr-harness`，RAP 模拟设备、RoboTwin、Brain 和 Cerebellum |
+| [HexaShell · 56444f0e](https://github.com/HexaFuture/HexaShell/tree/56444f0e59a9412d17a964624063c5040d7b53c6) | `vendor/HexaShell`，使用原始包结构以保留相对导入、URDF 和仿真环境脚本 |
+
+`lab.py check` 直接使用 XR 的 RAP 客户端、模拟后端和姿态转换，对照 HexaShell 的 `geometry.py`，再调用 `real/franka/arm.py` 与 `planner.py`。视觉参考在 `hexashell/vision/`，灵巧手仿真在 `hexashell/benches/dexjoco_x/`。标准 FR3 夹爪的工具中心与碰撞模型不能直接用于 Wuji。
+
+两套上游均以固定提交引用，遵循各自的 LICENSE、NOTICE 及第三方声明。模型、数据集与模拟器资产按各自条款另行准备。不要提交本地配置、模型密钥、训练权重、设备标识、现场日志或录像。

@@ -1,0 +1,5 @@
+# CPU probe only. Install each simulator in its own environment.
+numpy>=1.26,<3
+grpcio>=1.78,<2
+protobuf>=6.31.1,<7
+jsonschema>=4.23,<5
