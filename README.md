@@ -4,6 +4,8 @@
 
 **从 [分类抓取实验单](docs/SORTING.md) 开始。** 默认 B01，RoboTwin 的 `blocks_ranking_rgb / demo_randomized / 100000`。先验证初态、关节和末端动作，再用 XR Brain 跑完整任务。
 
+**[Phase 2 · 四组模型对照](experiments/phase2/README.md)**　在相同初态下交叉比较 GPT / RUA-R1 决策与 π0.5 / Ora 执行。先核验接入，再做 B01、C01 共 8 局。其余组合按结果选做。[首轮清单](experiments/phase2/core_trials.csv) 仅为计划。
+
 **当前可跑**　CPU 自检、RoboTwin 模拟设备启动器、DexJoCo-X 环境自检、旧部署只读盘点。两个模拟器需要各自的环境和资产。仓库没有内置抓瓶权重、真机控制入口或已打通的 XR→π0.5 执行器。
 
 ## 在另一台 Linux 电脑开始
