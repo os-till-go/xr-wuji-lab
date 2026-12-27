@@ -33,6 +33,15 @@
 - 若后续再出现：保留逐秒进程/端口采样与 `platform.log` 对应时段，并对比「提交 prompt 但 Brain 不做任何工具调用」的对照，以区分是 prompt/会话活动触发还是平台内部周期任务触发。
 - `stop_server` 的存活判定可改进：`/proc/<pid>/stat` 状态为 `Z` 时应视为已退出并按 `Popen.returncode` 记录信号，避免把进程被外部终止误记为“TERM 后仍存活”。
 
+## 02:14–02:21 后续观察（B04、B05）
+
+同一现象在 B 系列队列（`b0305`）再次出现，形态分两种：
+
+- **`b04-auto-1228-0213`（seed 100003）：短时只读不可用后恢复。** 02:14:26 提交 prompt；02:14:41–02:15:38 连续出现 `pipeline describe` 失败、`env_state` 400、`rap describe` 503 `source_unavailable`（`wuji-lab-sim Describe unavailable (ValueError)`）、`rap state` 502 `rap_read_failed`、若干只读 `pipeline` 失败；02:15:25 起 `rap state/obs/describe` 恢复 `ok`，之后 10 次写/判据正常推进，本局于 02:19:33 自主停止（另有 5 次右臂 IK 无解、1 次参数用法错）。RAP 进程未退出。
+- **`b05-auto-1228-0219`（seed 100004）：同 C03–C05 的 0 写入终止。** 02:20:28 提交 prompt；02:20:57 前后 RAP 对平台不可达（`robo.env_state()` 等调用失败）；02:21:02 Brain 称“所选 `wuji-lab-sim` 拒绝 RAP 连接，无法取得新观测或位姿”，未发运动命令即结束；本局 0 写 / 0 判据 / 0 步，02:21:20 结束（墙钟 87.5 s）。02:21:40 以同 runtime、同 seed 重跑 `b05-auto-1228-0221`。
+
+补充到「下一步」：B04 的恢复过程说明该不可用可以是秒~分钟级的瞬态（平台侧 `Describe`/状态读失败），RAP 未退出；当它恰好落在 Brain 第一步读状态时会直接触发 Brain 的“拒绝连接→停手”分支。若能在 Brain 侧或编排层对首个只读失败做一次有间隔的重读（不重发写动作），可把这类 0 写入终止变成可继续的局；这属于工程增强建议，未在本夜改动。
+
 ## 留存
 
-三局目录在受控环境 `runs/` 下（`c03-auto-1228-0101`、`c04-auto-1228-0102`、`c05-auto-1228-0104`，各约 5 MB，含 `closed.json`、`events-*.json`、`first/`、`sha256`）；诊断脚本与日志在 `local/auto/diag_rap_death.py`、`local/auto/diag_steps.py`、`local/auto/diag/`（不入库）。
+三局目录在受控环境 `runs/` 下（`c03-auto-1228-0101`、`c04-auto-1228-0102`、`c05-auto-1228-0104`，各约 5 MB，含 `closed.json`、`events-*.json`、`first/`、`sha256`）；诊断脚本与日志在 `local/auto/diag_rap_death.py`、`local/auto/diag_steps.py`、`local/auto/diag/`（不入库）。B04/B05 首局各自目录 `runs/b04-auto-1228-0213`、`runs/b05-auto-1228-0219`。
