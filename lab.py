@@ -110,6 +110,33 @@ def twin_args(args, out):
             '--robotwin-seed', str(args.seed), '--device', args.device]
 
 
+def prepare_sim(args, spec, out):
+    """Run isolated diagnostics. No model calls or writes to a pre-existing endpoint."""
+    import socket
+    from sim_watch import memory
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 50055))
+    print(f"Host available KiB: {memory()}. Running private RoboTwin probes.", flush=True)
+    subprocess.run([sys.executable, str(ROOT / "lab.py"), "check"], check=True, cwd=ROOT)
+    reference = None
+    for mode in ("joint", "lift"):
+        folder = out / mode
+        subprocess.run([sys.executable, str(ROOT / "motion_probe.py"), mode,
+                        "--case", spec["case"], "--planner", args.planner, "--device", args.device,
+                        "--out", str(folder), "--sim-write"], check=True, cwd=ROOT)
+        result = json.loads((folder / "diagnosis.json").read_text(encoding="utf8"))
+        if result.get("passed") is not True:
+            raise RuntimeError(f"{mode} diagnostic failed")
+        reset = json.loads((folder / "reset.json").read_text(encoding="utf8"))
+        if reference is not None and reference != reset:
+            raise RuntimeError("initial views or arms changed between probes")
+        reference = reset
+    (out / "reference.json").write_text(json.dumps({**spec, **reference}), encoding="utf8")
+    print(f"Read status with: {sys.executable} sim_watch.py {out}", flush=True)
+    print("Only after connecting this simulator in a new XR Brain session, submit once:", flush=True)
+    print(spec["instruction"], flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     cmd = parser.add_subparsers(required=True, dest='action')
@@ -127,6 +154,10 @@ def main():
     twin.add_argument('--curobo-budget', action='store_true',
                       help='Stage a bounded private worker for RoboTwin Curobo paths')
     twin.add_argument('--sim-write', action='store_true', help='Enable actions in RoboTwin only')
+    twin.add_argument('--continuous', action='store_true',
+                      help='Check fresh starts and monitor one RoboTwin episode (requires --sim-write)')
+    twin.add_argument('--motion-window-s', type=int,
+                      help='Lock subsequent writes on replies this late (continuous only, default 30)')
     dex = cmd.add_parser('dex')
     dex.add_argument('--task', choices=['hammer_nail', 'bimanual_photograph',
                                       'bimanual_microwave_cook'], default='hammer_nail')
@@ -146,6 +177,12 @@ def main():
             parser.error(str(exc))
         if args.planner not in ('mplib_RRT', 'curobo'):
             parser.error('unsupported ROBOTWIN_PLANNER')
+        if args.continuous and (not args.sim_write or not spec.get("case")):
+            parser.error('--continuous requires --sim-write and a known sorting or packing case')
+        if args.motion_window_s is not None and (not args.continuous or not 1 <= args.motion_window_s < 300):
+            parser.error('--motion-window-s requires --continuous and 1..299 seconds')
+        if args.continuous:
+            args.motion_window_s = args.motion_window_s or 30
         vars(args).update(spec)
         print(json.dumps(dict(**spec, planner=args.planner), ensure_ascii=False), file=sys.stderr)
     out = ROOT / 'runs' / f'{args.action}-{args.task}-{time.time_ns()}'
@@ -169,12 +206,16 @@ def main():
                    '--task', args.task, '--out', str(out)]
         cwd = HEXA
     out.mkdir(parents=True)
-    if args.action == 'robotwin' and (args.curobo_budget or args.planner == 'mplib_RRT'):
+    print(f'Run directory: {out}', flush=True)
+    if args.action == 'robotwin' and (args.continuous or args.curobo_budget or args.planner == 'mplib_RRT'):
         from sim_budget import stage
         env['PYTHONPATH'] = str(stage(RAP / 'rap', out / 'runtime'))
     meta = {**vars(args), 'versions': {p.name: v for p, v in PINS.items()}}
     (out / 'launch.json').write_text(json.dumps(meta, indent=2), encoding='utf8')
-    print(f'Run directory: {out}', flush=True)
+    if args.action == 'robotwin' and args.continuous:
+        from sim_budget import monitor
+        monitor(out / 'runtime', args.motion_window_s)
+        prepare_sim(args, spec, out)
     raise SystemExit(subprocess.call(command, cwd=cwd, env=env))
 
 

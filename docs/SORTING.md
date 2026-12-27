@@ -31,6 +31,38 @@ python motion_probe.py lift --case B01 --planner curobo --sim-write
 
 ## 3. 跑完整 XR 任务
 
+### 连续运行一局
+
+先在已配置 RoboTwin 的 Linux 仿真机激活项目环境。保留现场的独立录像和 Brain 事件采集，输出目录用绝对路径。确认没有旧任务占用 50055，未确认的历史写入不要重发。
+
+```bash
+git pull --ff-only
+git submodule update --init
+python lab.py robotwin --case B01 --planner mplib_RRT --sim-write --continuous
+```
+
+1. 这条命令先检查端口、运行 CPU 自检，再分别在全新仿真实例上做一次右臂关节和上移 1 cm 检查。两次都通过后自动启动第三个实例跑正式局。正式实例将任务、种子、步限、三路图像摘要与双臂状态和预检记录核对。任何不匹配都会中止。没有使用模型的探针不参与计分。一次命令只启动一局，C01 另开新局。
+2. 等工作台显示新模拟器在线，确认当前会话**只能控制本次 RoboTwin 模拟器**，没有接入实体设备、其他可写执行器或共享任务。若希望免逐次审批，在 XR Brain 这个会话的权限菜单中选择 **XR 自动执行**（`xr-autonomous`）。[上游说明](https://github.com/X-Square-Robot/xr-harness/blob/4156958d06ce5a6acf6c74662d5933430df7d534/xr-brain/apps/xrh/packages/xr-mcp/README.zh.md)说明它对获准的平台写入生效，权限覆盖当前会话可触达的 XR 设备。无法隔离时保留逐次确认。实验结束关闭该会话。脚本不会更改权限、模型路由或站点设置。
+3. 把终端最后打印的任务原文原样发送给 Brain 一次。脚本只启动环境和记录动作，不代替 Brain 提交任务，也不接管录像。不要用六步诊断回调做完整评测。单局内禁止复位，确认新局时另用新目录。若已有现场启动脚本，确认它实际使用本次生成的 `runtime/rap`，不要再起第二个服务。
+
+### 怎么查停在哪
+
+另开终端运行启动器打印的 `python sim_watch.py /绝对路径/本次运行目录`。只读本地 `motion.jsonl`，不占用仿真通道。每次调用按 RAP 的 `action`（操作 ID）和 `request_id` 核对。Brain 工具调用编号需用平台日志另行关联。
+
+| 最后一项 | 含义和处理 |
+|---|---|
+| 没有文件 | 先查端口、预检输出和 worker.log。服务启动失败时不要发送任务 |
+| ready 或 reply 后没有新 dispatch | 尚未收到下一条运动。查 Brain 当前权限、是否在审批、模型请求、连接与会话终态 |
+| dispatch / worker_start | 请求已交给通道或已到 worker，先查规划是否返回 |
+| plan / progress / feedback | 有计划、每 100 物理步的进度、实际反馈检查点。用同一动作两次读数判断是否仍推进。主机可用内存单位 KiB，不能据此判断显存或证明内存耗尽 |
+| rejected | 已确认执行计数与物理步都没改变，等回执后可换新目标。原请求不重发 |
+| judgment | worker 在回传前保存原生终态。即使工具报未到位，仍应先看 success 和 done。缺判定记未知 |
+| locked | 取消、通道异常或回执过晚。本局拒绝后续运动，先封存记录，勿重发或复位 |
+
+**等待时间**　默认的 `--motion-window-s 30` 从适配器派发开始算。执行期间只允许一条动作，超过窗口的回执仍保留，但锁住后续写入。它不强制杀进程，也不会修改外层超时。通过 `pending_s` 观察尚未返回的请求。上游 [xr-preset](https://github.com/X-Square-Robot/xr-harness/blob/4156958d06ce5a6acf6c74662d5933430df7d534/xr-brain/apps/xrh/packages/xr-preset/src/index.mjs) 的 `timeoutMs` 默认 30000，实际站点可能不同。若实测正常动作接近 30 秒，先在隔离仿真站点核对 Brain、工具传输和 RAP 的实际时限。例如，确认外层 90 秒、传输 70 秒后，再用 `--motion-window-s 60` 留回传余量。worker 套接字 300 秒只是独立的收发等待上限。外层断线未必传递取消事件，若 Brain 报超时，即使本地尚未出现 locked，也要停止派发并只读核对。
+
+### 原有手动入口
+
 选通过的规划器启动一个全新的模拟实例。下面以 mplib_RRT 为例。
 
 ```bash

@@ -1,0 +1,168 @@
+"""CPU regression checks, including the private RAP adapter and native execution loop."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+import lab
+from rap.model import ActionContext
+from sim_budget import monitor, stage
+from sim_watch import Gate, status
+
+
+class TestContinuity(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+        self.gate = Gate(self.folder, 30)
+        self.worker = Mock(closed=False)
+        self.worker.call.return_value = {"completion": "target_reached"}
+
+    def call(self, action="a", request="first"):
+        return self.gate.execute(self.worker, [], ActionContext(action, request_id=request))
+
+    def test_late_and_duplicate(self):
+        with patch("sim_watch.time.monotonic", side_effect=[10, 40]):
+            with self.assertRaises(TimeoutError):
+                self.call()
+        self.assertEqual(status(self.folder)["last"]["cause"], "late_reply")
+        with self.assertRaises(RuntimeError):
+            self.call("b", "second")
+        self.assertEqual(self.worker.call.call_count, 1)
+
+    def test_cancel_while_executing(self):
+        context = ActionContext("a")
+        def cancel(*args, **kwargs):
+            context.cancelled.set()
+            return {"completion": "commands_sent"}
+        self.worker.call.side_effect = cancel
+        with self.assertRaises(TimeoutError):
+            self.gate.execute(self.worker, [], context)
+        self.assertTrue(self.gate.blocked)
+        self.assertEqual(status(self.folder)["last"]["cause"], "cancelled")
+
+    def test_lost_reply(self):
+        self.worker.call.side_effect = EOFError()
+        with self.assertRaises(EOFError):
+            self.call()
+        self.assertIsNone(status(self.folder)["judgment"])
+        with self.assertRaises(RuntimeError):
+            self.call("b", "second")
+        self.worker.call.assert_called_once()
+
+    def test_known_rejection_permits_new_request_only(self):
+        self.worker.call.side_effect = [{"lab_rejected": "IK failed"}, {"completion": "commands_sent"}]
+        with self.assertRaisesRegex(ValueError, "IK"):
+            self.call()
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            self.call("b")
+        self.call("c", "new")
+        self.assertEqual(self.worker.call.call_count, 2)
+
+    def test_different_resets_abort(self):
+        def run(cmd, **kwargs):
+            if cmd[-1] != "check":
+                folder = Path(cmd[cmd.index("--out")+1])
+                folder.mkdir()
+                (folder / "diagnosis.json").write_text('{"passed":true}')
+                (folder / "reset.json").write_text(json.dumps({"arms": folder.name}))
+        args = SimpleNamespace(device="cpu", planner="mplib_RRT")
+        with patch("lab.subprocess.run", side_effect=run), patch("socket.socket"):
+            with self.assertRaisesRegex(RuntimeError, "changed"):
+                lab.prepare_sim(args, lab.cases()["B01"], self.folder)
+        self.assertFalse((self.folder / "reference.json").exists())
+
+    def test_requires_sim_write(self):
+        with patch("sys.stderr"), patch.object(sys, "argv", ["lab.py","robotwin","--continuous"]), \
+                patch("lab.check_sources"), patch("lab.subprocess.call") as launch:
+            with self.assertRaises(SystemExit) as exc:
+                lab.main()
+            self.assertEqual(exc.exception.code, 2)
+            launch.assert_not_called()
+
+    def test_staged_worker_and_adapter(self):
+        root = stage(lab.RAP / "rap", self.folder / "runtime")
+        monitor(root, 30)
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(
+            map(str, (root, lab.ROOT, lab.ROOT / "tests"))))
+        subprocess.run([sys.executable, "-c", STAGED], cwd=self.folder, env=env, check=True)
+
+
+STAGED = """
+import base64
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+from rap.model import ActionContext, ActionFailed
+from rap.adapters.robotwin.adapter import RobotwinAdapter
+from rap.adapters.robotwin.worker import Env
+from rap.adapters.robotwin.sim_watch import run_worker, status
+from test_sorting import Worker
+from sim_episode import rgb_digest
+import lab
+
+spec = lab.cases()['C01']
+worker = Worker(spec)
+digest = rgb_digest(base64.b64decode(worker.png))
+ref = dict(**spec, arms=worker.arms,
+           reset_camera_rgb_sha256=dict.fromkeys(['head','left_wrist','right_wrist'], digest))
+Path('reference.json').write_text(json.dumps(ref))
+adapter = RobotwinAdapter(worker)
+assert status(Path.cwd())['last']['event'] == 'ready'
+try:
+    adapter.reset_env()
+except ValueError:
+    pass
+else:
+    raise AssertionError('unexpected reset')
+env = Env.__new__(Env)
+env.steps, env.seed, env.task, env.episode_num = 0, spec['seed'], spec['task'], 0
+env.env = SimpleNamespace(eval_success=False, take_action_cnt=0, step_lim=800,
+                          scene=Mock(), check_success=lambda: env.steps == 122)
+env._plan = lambda t: ('left', 2, None, None, None)
+env._feedback = lambda t: {'target_reached': False}
+def invoke(method, **params):
+    assert method == 'execute'
+    return run_worker(env, params)
+worker.call = invoke
+try:
+    adapter.execute([{'action': {'completion': 'target_reached'}}], ActionContext('abc'))
+except ActionFailed:
+    pass
+else:
+    raise AssertionError('expected non-arrival receipt')
+rows = [json.loads(s) for s in Path('motion.jsonl').read_text().splitlines()]
+assert {'dispatch','worker_start','plan','feedback','progress','judgment','reply'} <= {r['event'] for r in rows}
+assert [r['step'] for r in rows if r['event']=='feedback'] == list(range(2, 122, 10))
+assert status(Path.cwd())['judgment']['success'] is True
+assert status(Path.cwd())['judgment']['step'] == 122
+assert status(Path.cwd())['judgment']['completion'] == 'not_reached'
+assert env.env.scene.step.call_count == 122
+# An arm plan adds 250 settling steps. The first feedback point is step 252.
+import numpy as np
+env.steps, env.env.eval_success, env.env.take_action_cnt = 0, False, 0
+env.env.check_success = lambda: False
+env.env.robot = Mock()
+env._plan = lambda t: ('left', 2, np.zeros((2,6)), np.zeros((2,6)), None)
+env._feedback = lambda t: {'target_reached': env.steps >= 262}
+adapter.execute([{'action': {'completion': 'target_reached'}}], ActionContext('arm'))
+rows = [json.loads(s) for s in Path('motion.jsonl').read_text().splitlines()]
+assert [r['step'] for r in rows if r['event']=='feedback' and r['action']=='arm'] == [252, 262]
+assert status(Path.cwd())['judgment']['success'] is False
+assert status(Path.cwd())['judgment']['completion'] == 'target_reached'
+wrong = Worker(spec)
+wrong.state['seed'] += 1
+try:
+    RobotwinAdapter(wrong)
+except ValueError:
+    pass
+else:
+    raise AssertionError('accepted a different seed')
+"""

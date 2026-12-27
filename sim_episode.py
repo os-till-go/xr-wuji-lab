@@ -119,7 +119,7 @@ async def play(client, adapter, decide, out, limit, *, spec=None, initial_obs=No
 async def session(root, python, out, spec, operation, *, device, curobo_budget, **metadata):
     """One local simulator, one episode, no externally supplied RAP address."""
     check_sources()
-    out = Path(out)
+    out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=False)
     save(out, "intent", dict(**spec, device=device, curobo_budget=curobo_budget,
                              planner=os.environ.get("ROBOTWIN_PLANNER", "mplib_RRT"), **metadata))
@@ -143,7 +143,14 @@ async def session(root, python, out, spec, operation, *, device, curobo_budget, 
             return await operation(client, adapter, obs)
     finally:
         try:
-            save(out,"final",adapter.get_env_state(include_score=True))
+            import sys
+            original = sys.exc_info()[1]
+            try:
+                save(out, "final", adapter.get_env_state(include_score=True))
+            except Exception as exc:
+                if original is None:
+                    raise
+                original.add_note(f"Final state unavailable: {exc!r}")
         finally:
             if server:
                 await server.stop(0)

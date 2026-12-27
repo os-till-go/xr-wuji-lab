@@ -102,6 +102,7 @@ def main():
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--reference", type=Path, help="Local reset_fingerprint.json")
     p.add_argument("--from-run", type=Path, help="A new sim_episode diagnostic directory")
+    p.add_argument("--out", type=Path, help="New diagnostic directory")
     p.add_argument("--dry-run", action="store_true")
     args = p.parse_args()
     if (args.mode == "replay") != bool(args.from_run):
@@ -112,7 +113,7 @@ def main():
     print(json.dumps(dict(**spec, mode=args.mode, planner=args.planner)), flush=True)
     if args.dry_run:
         return
-    out = ROOT / "runs" / f"probe-{args.case}-{args.mode}-{args.planner}-{time.time_ns()}"
+    out = args.out.resolve() if args.out else ROOT / "runs" / f"probe-{args.case}-{args.mode}-{args.planner}-{time.time_ns()}"
     vars(args).update(spec)
     twin_args(args, out)  # Check worker interpreter and native task files.
     os.environ["ROBOTWIN_PLANNER"] = args.planner
