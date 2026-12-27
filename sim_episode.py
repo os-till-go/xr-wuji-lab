@@ -1,5 +1,8 @@
 """Isolated RAP end-to-end episode with a caller-supplied vision decision function."""
 import asyncio
+import hashlib
+from io import BytesIO
+from cases import select, verify_start
 import json
 import math
 import os
@@ -47,9 +50,19 @@ def save(folder, name, data):
         os.fsync(file.fileno())
 
 
-async def observe(client):
+def rgb_digest(data):
+    from PIL import Image
+    with Image.open(BytesIO(data)) as image:
+        rgb = image.convert("RGB")
+        header = f"uint8{(rgb.height, rgb.width, 3)}".encode("ascii")
+        return hashlib.sha256(header + rgb.tobytes()).hexdigest()
+
+
+async def observe(client, output=None):
     targets = [pb.TargetRef(instance_id="arm."+k, capability="state") for k in ("left","right")]
-    targets.append(pb.TargetRef(instance_id="camera.front", capability="rgb"))
+    views = {"front": "head", "left_wrist": "left_wrist", "right_wrist": "right_wrist"}
+    for camera in views if output else ["front"]:
+        targets.append(pb.TargetRef(instance_id="camera." + camera, capability="rgb"))
     stream = client.read(pb.ReadRequest(targets=targets), timeout=60)
     try:
         frame = await stream.read()
@@ -57,24 +70,34 @@ async def observe(client):
         stream.cancel()
     arms = {s.target.instance_id.split(".")[-1]: MessageToDict(s.values)
             for s in frame.samples if not s.data}
-    png, = [s.data for s in frame.samples if s.data]
-    if not png.startswith(b"\x89PNG") or set(arms) != {"left","right"}:
+    images = {s.target.instance_id.split(".")[-1]: s.data for s in frame.samples if s.data}
+    if (set(arms) != {"left","right"} or set(images) != (set(views) if output else {"front"})
+            or not all(v.startswith(b"\x89PNG") for v in images.values())):
         raise ValueError("incomplete observation")
-    return png, arms
+    if output:
+        hashes = {}
+        for key, name in views.items():
+            data = images[key]
+            hashes[name] = rgb_digest(data)
+            with (output / f"reset-{name}.png").open("xb") as f:
+                f.write(data)
+        save(output, "reset", dict(arms=arms, reset_camera_rgb_sha256=hashes))
+    return images["front"], arms
 
 
-async def play(client, adapter, decide, out, limit):
+async def play(client, adapter, decide, out, limit, *, spec=None, initial_obs=None):
     history = []
     state = adapter.get_env_state(include_score=True)
     save(out,"initial",state)
     if state["physics_step"] or state["done"]:
         raise RuntimeError("expected a fresh simulation")
     for i in range(limit):
-        png, arms = await observe(client)
-        save(out,f"{i}-model-intent",dict(round=i))
+        png, arms = initial_obs if i == 0 and initial_obs else await observe(client)
+        save(out, f"{i}-model-intent", dict(round=i, arms=arms, case=spec))
         args = await asyncio.to_thread(decide, png, arms, history)
         command = target(args, arms)
         save(out,f"{i}-write-intent",args)
+        save(out,f"{i}-target",MessageToDict(command))
         request = pb.WriteInput(request_id=f"{out.name}-{i}", targets=[command])
         replies = [m async for m in client.write(iter([request]),timeout=120)]
         save(out,f"{i}-receipt",[MessageToDict(m) for m in replies])
@@ -93,21 +116,19 @@ async def play(client, adapter, decide, out, limit):
     return state
 
 
-async def run(root, python, out, decide, *, seed=0, limit=6, device="cuda:0", curobo_budget=False):
-    """Run the fixed hammer task. Only the local simulator can receive writes."""
-    if not 1 <= limit <= 6:
-        raise ValueError("one to six decisions")
+async def session(root, python, out, spec, operation, *, device, curobo_budget, **metadata):
+    """One local simulator, one episode, no externally supplied RAP address."""
     check_sources()
     out = Path(out)
     out.mkdir(parents=True, exist_ok=False)
-    save(out,"intent",dict(seed=seed, limit=limit, task="beat_block_hammer", device=device,
-                           curobo_budget=curobo_budget))
+    save(out, "intent", dict(**spec, device=device, curobo_budget=curobo_budget,
+                             planner=os.environ.get("ROBOTWIN_PLANNER", "mplib_RRT"), **metadata))
     adapter_class = RobotwinAdapter
     if curobo_budget:
         from sim_budget import private_adapter
         adapter_class = private_adapter(RAP / "rap", out / "runtime")
-    adapter = adapter_class.launch(root=root, python=python, task="beat_block_hammer",
-                                   config="demo_clean", seed=seed, device=device, log_dir=out)
+    adapter = adapter_class.launch(root=root, python=python, task=spec["task"],
+                                   config=spec["config"], seed=spec["seed"], device=device, log_dir=out)
     runtime = Runtime(adapter.capabilities,adapter,adapter,devices=adapter.devices,
                       runtime_id=out.name,env=adapter.env,read_only=False)
     server = None
@@ -115,7 +136,11 @@ async def run(root, python, out, decide, *, seed=0, limit=6, device="cuda:0", cu
         server, port = await start_server(runtime,bind="127.0.0.1:0")
         async with Client(f"127.0.0.1:{port}") as client:
             await client.describe(timeout=20)
-            return await play(client, adapter, decide, out, limit)
+            state = adapter.get_env_state(include_score=True)
+            save(out, "reset-state", state)
+            verify_start(spec, state)
+            obs = await observe(client, out)
+            return await operation(client, adapter, obs)
     finally:
         try:
             save(out,"final",adapter.get_env_state(include_score=True))
@@ -123,3 +148,21 @@ async def run(root, python, out, decide, *, seed=0, limit=6, device="cuda:0", cu
             if server:
                 await server.stop(0)
             await runtime.close()
+
+
+async def run(root, python, out, decide, *, case=None, task=None, config=None, seed=None,
+              limit=6, device="cuda:0", curobo_budget=False, pass_instruction=False):
+    """Diagnostic replay only. With pass_instruction=True also pass instruction= to decide."""
+    if not 1 <= limit <= 6:
+        raise ValueError("one to six decisions")
+    spec = select(case, task, config, seed)
+    if pass_instruction and not spec.get("instruction"):
+        raise ValueError("no evaluation instruction for this task/config/seed")
+
+    async def execute(client, adapter, obs):
+        from functools import partial
+        callback = partial(decide, instruction=spec["instruction"]) if pass_instruction else decide
+        return await play(client, adapter, callback, Path(out), limit, spec=spec, initial_obs=obs)
+
+    return await session(root, python, out, spec, execute, device=device, curobo_budget=curobo_budget,
+                         kind="diagnostic", limit=limit, pass_instruction=pass_instruction)

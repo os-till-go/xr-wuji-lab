@@ -4,7 +4,7 @@
 
 ## 路线 A · XR + RoboTwin 2.0
 
-路径预算兼容、模型工具回环和逐动作回执见[单局复核](reports/xr-hammer-loop-20261227.md)。
+当前执行[分类抓取实验单](SORTING.md)。[旧锤击复核](reports/xr-hammer-loop-20261227.md)仅用于追溯规划故障。
 
 沿用已有的 RoboTwin 2.0 checkout、资产和可用的模拟器 Python。RAP 在主环境启动，另用指定解释器启动 SAPIEN worker。仓库不分发 RoboTwin 资产。先在已建好的 CPU 环境中运行以下命令，将例子改为绝对路径。
 
@@ -13,8 +13,8 @@ source .venv/bin/activate
 export ROBOTWIN_ROOT=/path/to/RoboTwin
 export ROBOTWIN_PYTHON=/path/to/robotwin-env/bin/python
 "$ROBOTWIN_PYTHON" -c 'import sapien, cv2, yaml, numpy, mplib'
-python lab.py robotwin --task beat_block_hammer --config demo_clean --seed 0 --dry-run
-python lab.py robotwin --task beat_block_hammer --config demo_clean --seed 0
+python lab.py robotwin --case B01 --dry-run
+python lab.py robotwin --case B01
 ```
 
 - 默认只读，固定本机回环地址 `127.0.0.1:50055`，启动时会载入场景，保留终端。浏览器访问 `http://127.0.0.1:50055/` 核对设备、前视和两个腕部画面。干跑仅检查目录及参数。
@@ -32,9 +32,9 @@ cd vendor/xr-harness
 
 在 System 0 注册上面的本地地址，确认名称为 `wuji-lab-sim`，核对 RAP 能力与画面。主机不同则通过受控连接转发本地端口，避免对公网暴露服务。配置和密钥只存本地。详情见 [XR 部署](../vendor/xr-harness/DEPLOY.md)。
 
-确认读取正常后，在第一个终端 Ctrl+C 关闭只读实例，以相同参数追加 `--sim-write` 重新启动。检查平台重新发现的写权限，仅在该模拟实例上启用。选择已配置的视觉模型和大脑直控模式，先跑一局，按环境的真实任务指令和评分判定。第一轮不接真实 π0.5。启动 RAP 不会自动发出任务。记录任务、初态、模型、耗时、失败原因和环境判定。种子 0 用于联调，不能当成已经验收的评测初态。
+确认读取正常后，在第一个终端 Ctrl+C 关闭只读实例，以相同参数追加 `--sim-write` 重新启动。检查平台重新发现的写权限，仅在该模拟实例上启用。选择已配置的视觉模型和大脑直控模式，先跑一局，按环境的真实任务指令和评分判定。第一轮不接真实 π0.5。启动 RAP 不会自动发出任务。记录任务、初态、模型、耗时、失败原因和环境判定。使用启动时打印的完整 instruction。当前仅支持任务参数对齐，需另核对每局复位证据和计步单位。
 
-## 路线 B · HexaShell + DexJoCo-X
+## 路线 B · HexaShell + DexJoCo-X（独立的灵巧手回归）
 
 已有环境时直接复用它的 env.sh 与 Python。没有环境时先查看上游 `scripts/setup/setup_dexjoco_x.sh` 的 Conda、网络及数据要求，在 vendor/HexaShell 下运行该脚本。默认可能下载数 GB 训练数据，仅做环境自检可选 `TRAINING=0`。数据和模型遵循上游使用条款。
 

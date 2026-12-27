@@ -1,0 +1,48 @@
+# 分类抓取与运动诊断
+
+先让右臂在排序场景中执行一次可以量出来的动作。换任务会改变场景，无法自动解决规划失败。所有探针都只创建本进程的 RoboTwin 模拟器，不接真机、不调用模型。结果不能计入任务成功率。
+
+## 1. 场景与指令
+
+| 编号 | RoboTwin 任务 | 要做什么 | 种子（按编号顺序） | 原生步限 |
+|---|---|---|---|---:|
+| B01–B05 | blocks_ranking_rgb | 三个方块从左到右按红、绿、蓝排成一行 | 100000、100001、100002、100003、100004 | 1200 |
+| C01–C05 | place_cans_plasticbox | 将两只罐子都放入指定塑料盒 | 100000、100002、100003、100004、100005 | 800 |
+
+配置统一为 `demo_randomized`。在仓库根目录激活虚拟环境，先按 [SIMULATION.md](SIMULATION.md) 设置 ROBOTWIN_ROOT 和 ROBOTWIN_PYTHON。执行 `python lab.py cases` 可离线查看每局原文、摘要值和参数，来源为锁定版 HexaShell 的 `hexashell/benches/robotwin/eval_seeds.json`。不同种子的指令可能指定手侧，不要统一改写。
+
+## 2. 一次只排查一个问题
+
+```bash
+python motion_probe.py reset --case B01
+python motion_probe.py joint --case B01 --sim-write
+python motion_probe.py lift --case B01 --planner mplib_RRT --sim-write
+python motion_probe.py lift --case B01 --planner curobo --sim-write
+```
+
+每条命令开新局并打印本地证据目录。先看上一步记录再继续。无需先启动工作台或另一个 RAP 服务。可追加 `--dry-run` 只显示参数。写操作须指定 `--sim-write`。
+
+1. **复位**。核对任务、seed、原生步限、非终局、零步及三张开局 PNG。若已有同初态记录，在各次探针追加 `--reference /path/to/reset_fingerprint.json`。校验 actual_seed、step_lim_actual、instruction_sha256 和 reset_camera_rgb_sha256，任一不符就拒绝动作。RGB 摘要按 uint8、HWC 形状及原始像素字节计算，键为 head、left_wrist、right_wrist。它检验画面和预期指令，不能代替物体位姿、初始关节和实际模型输入核对。
+2. **关节**。右臂第一关节从读数增加 0.01 rad，绕过末端规划。若失败，查写权限、关节限制、执行回执与物理步，先别测模型。
+3. **末端**。保持姿态，世界系 Z 增加 1 cm。对同一初态分别测 mplib_RRT 和 cuRobo。比较 reset.json、command.json，起点或目标不同则不可归因于规划器。cuRobo 探针自动使用独立副本的路径长度兼容检查。若仅一个通过，先用通过者联调。若都失败，复核 TCP 到规划连杆的变换、姿态、碰撞和可达性。
+4. **首个模型动作复核**。如新任务的独立回环首个平移失败，确认原请求已结束，用 `python motion_probe.py replay --case B01 --from-run /path/to/diagnostic --sim-write` 在新局复查。只接受新版 sim_episode 保存的同任务、同指令、同初态、同臂首次平移。不能导入旧锤击坐标。左臂追加 `--arm left`。
+
+探针结果看 diagnosis.json。动作通过须同时满足成功回执、物理步增加、实测移动及到位误差检查（关节 0.001 rad，末端 1 mm / 0.02 rad）。失败查 command.json、receipts.json、after.json、measured.json、final.json 和 worker.log。异常中断可能缺少部分文件，回执未知时先核查已有请求，不自动重发。
+
+## 3. 跑完整 XR 任务
+
+选通过的规划器启动一个全新的模拟实例。下面以 mplib_RRT 为例。
+
+```bash
+python lab.py robotwin --case B01 --planner mplib_RRT --sim-write
+```
+
+如果改用 cuRobo，换成 `--planner curobo --curobo-budget`。工作台只连接该模拟实例，在新会话中向 Brain 发送终端显示的 instruction 原文，保留首帧、三视角、目标位姿、动作回执、物理步、末态、原生判定与连续录像。启动器只提供环境和指令文本，不会自动向 Brain 提交任务，也不会自动采集完整录像。正式局需再次核对初态，探针的复位记录不能替代正式局。
+
+先验 B01，再看 C01，确认反馈完整后扩展剩余 8 局。独立回环 `sim_episode.run(..., case="B01", pass_instruction=True)` 向外部 decide 传入 `instruction=`，仅支持最多六次平移或开合决策，适合调试，不承担完整排序评测。旧三参数回调可继续使用，需自行提供原文。旧锤击回归须明确指定 `task="beat_block_hammer", config="demo_clean", seed=0`。
+
+## 4. 怎么对照
+
+- 记录每局任务、模型和执行方式、版本、seed、原文摘要、三视角、机器人型号与起始状态、场景核验、动作请求数、物理步、首次达标时间、干预与停止原因。使用模拟器原生成功标记，失败和未知分别记录。
+- 以首个可用观测为计时起点，单列 1200 秒内首次达标。该时间窗用来复核结果，启动器不自动终止任务。原生步限与秒数分开。XR worker 按整次动作推进 take_action_cnt，一次动作可跨多个 4 ms 物理步。不能直接与按控制步计数的 VLA 比较步数或宣称等预算。
+- 相同任务、指令和种子只说明参数对齐。实际场景、机器人或计时口径未核实时单列为工程验证。XR 大脑直控与 VLA 加监测属于不同执行路线，比较的是整套系统。验证纠偏增益还需固定同一 VLA 和控制器，只改变是否允许干预。

@@ -1,5 +1,6 @@
 """Local CPU checks and simulation launchers. No physical device backend."""
 import argparse
+from cases import cases, select
 import asyncio
 import json
 import os
@@ -113,10 +114,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     cmd = parser.add_subparsers(required=True, dest='action')
     cmd.add_parser('check')
+    cmd.add_parser('cases', help='Show sorting and packing instructions without starting RAP')
     twin = cmd.add_parser('robotwin')
-    twin.add_argument('--task', default='beat_block_hammer')
-    twin.add_argument('--config', default='demo_clean')
-    twin.add_argument('--seed', type=int, default=0)
+    twin.add_argument('--case', help='B01..B05 (default B01), C01..C05')
+    twin.add_argument('--task')
+    twin.add_argument('--config')
+    twin.add_argument('--seed', type=int)
+    twin.add_argument('--planner', choices=['mplib_RRT', 'curobo'],
+                      default=os.environ.get('ROBOTWIN_PLANNER', 'mplib_RRT'))
     twin.add_argument('--device', default='cuda:0')
     twin.add_argument('--dry-run', action='store_true')
     twin.add_argument('--curobo-budget', action='store_true',
@@ -131,9 +136,22 @@ def main():
         report = {'mode': 'mock+offline', **asyncio.run(mock_probe()), **pose_probe()}
         print(json.dumps(report, indent=2))
         return
+    if args.action == 'cases':
+        print(json.dumps(cases(), indent=2, ensure_ascii=False))
+        return
+    if args.action == 'robotwin':
+        try:
+            spec = select(args.case, args.task, args.config, args.seed)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if args.planner not in ('mplib_RRT', 'curobo'):
+            parser.error('unsupported ROBOTWIN_PLANNER')
+        vars(args).update(spec)
+        print(json.dumps(dict(**spec, planner=args.planner), ensure_ascii=False), file=sys.stderr)
     out = ROOT / 'runs' / f'{args.action}-{args.task}-{time.time_ns()}'
     env = os.environ.copy()
     if args.action == 'robotwin':
+        env['ROBOTWIN_PLANNER'] = args.planner
         command = twin_args(args, out)
         if not args.sim_write:
             command.append('--read-only')
