@@ -119,6 +119,8 @@ def main():
     twin.add_argument('--seed', type=int, default=0)
     twin.add_argument('--device', default='cuda:0')
     twin.add_argument('--dry-run', action='store_true')
+    twin.add_argument('--curobo-budget', action='store_true',
+                      help='Stage a bounded private worker for RoboTwin Curobo paths')
     twin.add_argument('--sim-write', action='store_true', help='Enable actions in RoboTwin only')
     dex = cmd.add_parser('dex')
     dex.add_argument('--task', choices=['hammer_nail', 'bimanual_photograph',
@@ -149,6 +151,9 @@ def main():
                    '--task', args.task, '--out', str(out)]
         cwd = HEXA
     out.mkdir(parents=True)
+    if args.action == 'robotwin' and args.curobo_budget:
+        from sim_budget import stage
+        env['PYTHONPATH'] = str(stage(RAP / 'rap', out / 'runtime'))
     meta = {**vars(args), 'versions': {p.name: v for p, v in PINS.items()}}
     (out / 'launch.json').write_text(json.dumps(meta, indent=2), encoding='utf8')
     print(f'Run directory: {out}', flush=True)

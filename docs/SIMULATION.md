@@ -4,6 +4,8 @@
 
 ## 路线 A · XR + RoboTwin 2.0
 
+路径预算兼容、模型工具回环和逐动作回执见[单局复核](reports/xr-hammer-loop-20261227.md)。
+
 沿用已有的 RoboTwin 2.0 checkout、资产和可用的模拟器 Python。RAP 在主环境启动，另用指定解释器启动 SAPIEN worker。仓库不分发 RoboTwin 资产。先在已建好的 CPU 环境中运行以下命令，将例子改为绝对路径。
 
 ```bash
