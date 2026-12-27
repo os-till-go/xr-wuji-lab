@@ -13,11 +13,11 @@ def check_platform(mcp):
         raise RuntimeError(reason)
 
 
-def check_pair(local_describe, mcp):
+def check_pair(local_status, mcp):
     """Bracket the platform request with direct probes. Never dispatch actions."""
-    for label, probe in (("local_before", local_describe),
+    for label, probe in (("local_before", local_status),
                          ("platform", lambda: check_platform(mcp)),
-                         ("local_after", local_describe)):
+                         ("local_after", local_status)):
         start = time.monotonic()
         try:
             probe()
@@ -30,24 +30,40 @@ def check_pair(local_describe, mcp):
                    unix=time.time())
 
 
+def wait_ready(local_status, mcp, validate, record, sleep=time.sleep):
+    """Only retry platform refusals bracketed by healthy live reads."""
+    for delay in (0, 1, 2, 4, 8, 16, 30, 30, 30):
+        sleep(delay)
+        validate()
+        rows = list(check_pair(local_status, mcp))
+        record(rows)
+        states = [row["status"] for row in rows]
+        if states != ["ok", "refused", "ok"]:
+            return states == ["ok"] * 3
+    return False
+
+
 if __name__ == "__main__":
-    import asyncio
     import sys
 
-    from rap.client import Client
+    import grpc
+    from cerebellum_robot.rap_transport import RapTransport
     import xrapi
 
-    enabled = [m for m in xrapi.machines() if m.get("enabled")]
     endpoint = "127.0.0.1:50055"
-    if [(m.get("id"), m.get("address")) for m in enabled] != [
-        ("wuji-lab-sim", endpoint)
-    ]:
-        sys.exit("Expected only the local simulation")
 
-    async def direct():
-        async with Client(endpoint) as client:
-            await client.describe(timeout=5)
+    def validate():
+        enabled = [m for m in xrapi.machines() if m.get("enabled")]
+        if [(m.get("id"), m.get("address")) for m in enabled] != [
+            ("wuji-lab-sim", endpoint)
+        ]:
+            sys.exit("Expected only the local simulation")
 
-    rows = list(check_pair(lambda: asyncio.run(direct()), xrapi.init.mcp))
-    print(json.dumps(rows))
-    sys.exit(int(any(row["status"] != "ok" for row in rows)))
+    def direct():
+        with grpc.insecure_channel(endpoint) as channel:
+            RapTransport(channel, address=endpoint).status(3)
+
+    def record(rows):
+        print(json.dumps(rows), flush=True)
+
+    sys.exit(int(not wait_ready(direct, xrapi.init.mcp, validate, record)))

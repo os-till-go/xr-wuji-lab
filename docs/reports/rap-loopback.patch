@@ -1,0 +1,13 @@
+diff --git a/xr-cerebellum/cerebellum/platform/domains/rap.py b/xr-cerebellum/cerebellum/platform/domains/rap.py
+--- a/xr-cerebellum/cerebellum/platform/domains/rap.py
++++ b/xr-cerebellum/cerebellum/platform/domains/rap.py
+@@ -260,6 +260,9 @@ def _channel(connection, timeout: float = 3.0):
+     channel = rap_channel(
+         address,
+         options=(
++            # The local simulator is replaced between episodes. Keep a failed
++            # background connection from delaying an independent RAP call.
++            ("grpc.use_local_subchannel_pool", int(address == "127.0.0.1:50055")),
+             ("grpc.keepalive_time_ms", 20000),
+             ("grpc.keepalive_timeout_ms", 5000),
+             ("grpc.max_receive_message_length", 32 * 1024 * 1024),
