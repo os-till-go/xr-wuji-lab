@@ -41,6 +41,28 @@ class TestBudget(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.check(SimpleNamespace(plan_step_lim=limit),dict(position=[1]))
 
+    def test_backend_selection(self):
+        from unittest.mock import patch
+        import os
+        import sys
+        code = patched(self.source)
+        start = code.index('        planner = getattr(robot, arm + "_planner")')
+        stop = code.index('        entity = getattr(robot, arm + "_entity")', start)
+        namespace = dict(os=os, sys=sys)
+        exec("def choose(robot, arm='right'):\n" + code[start:stop] + "        return planner", namespace)
+        native = type("MplibPlanner", (), {"planner_type": "mplib_RRT"})()
+        robot = SimpleNamespace(right_planner=CuroboPlanner(), right_mplib_planner=native)
+        with patch.dict(os.environ, ROBOTWIN_PLANNER="mplib_RRT"):
+            self.assertIs(namespace["choose"](robot), native)
+            del robot.right_mplib_planner
+            with self.assertRaises(ValueError):
+                namespace["choose"](robot)
+        with patch.dict(os.environ, ROBOTWIN_PLANNER="curobo"):
+            self.assertIs(namespace["choose"](robot), robot.right_planner)
+            robot.right_planner = native
+            with self.assertRaises(ValueError):
+                namespace["choose"](robot)
+
     def test_private_tree(self):
         with TemporaryDirectory() as tmp:
             dest = stage(self.rap, Path(tmp)/"import")

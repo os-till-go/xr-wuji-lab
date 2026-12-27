@@ -169,7 +169,7 @@ def main():
                    '--task', args.task, '--out', str(out)]
         cwd = HEXA
     out.mkdir(parents=True)
-    if args.action == 'robotwin' and args.curobo_budget:
+    if args.action == 'robotwin' and (args.curobo_budget or args.planner == 'mplib_RRT'):
         from sim_budget import stage
         env['PYTHONPATH'] = str(stage(RAP / 'rap', out / 'runtime'))
     meta = {**vars(args), 'versions': {p.name: v for p, v in PINS.items()}}

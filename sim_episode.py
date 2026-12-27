@@ -124,7 +124,7 @@ async def session(root, python, out, spec, operation, *, device, curobo_budget, 
     save(out, "intent", dict(**spec, device=device, curobo_budget=curobo_budget,
                              planner=os.environ.get("ROBOTWIN_PLANNER", "mplib_RRT"), **metadata))
     adapter_class = RobotwinAdapter
-    if curobo_budget:
+    if curobo_budget or os.environ.get("ROBOTWIN_PLANNER") == "mplib_RRT":
         from sim_budget import private_adapter
         adapter_class = private_adapter(RAP / "rap", out / "runtime")
     adapter = adapter_class.launch(root=root, python=python, task=spec["task"],
