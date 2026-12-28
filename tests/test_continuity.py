@@ -94,7 +94,61 @@ class TestContinuity(unittest.TestCase):
         subprocess.run([sys.executable, "-c", STAGED], cwd=self.folder, env=env, check=True)
 
 
-STAGED = """
+    def test_stop_over_local_rap(self):
+        root = stage(lab.RAP / "rap", self.folder / "runtime")
+        monitor(root, 30)
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(
+            map(str, (root, lab.ROOT, lab.ROOT / "tests"))))
+        subprocess.run([sys.executable, "-c", SETUP + STOP],
+                       cwd=self.folder, env=env, check=True, timeout=45)
+
+
+STOP = """
+import asyncio
+from rap.runtime import Runtime
+from rap.server import start_server
+from rap.client import Client
+from rap.protocol import rap_pb2 as pb
+
+async def check():
+    runtime = Runtime(adapter.capabilities, adapter, adapter, devices=adapter.devices,
+                      runtime_id="wuji-lab-sim", env=adapter.env)
+    server, port = await start_server(runtime, bind="127.0.0.1:0")
+    try:
+        async with Client(f"127.0.0.1:{port}") as client:
+            desc = await client.describe(timeout=5)
+            key = next(c for c in desc.capabilities if c.capability == "stop")
+            from rap.model import struct
+            stop = pb.WriteTarget(instance_id=key.instance_id, capability=key.capability,
+                                  values=struct({"reason": "episode timeout"}))
+            request = pb.WriteInput(request_id="stop-local", targets=[stop])
+            replies = [m async for m in client.write(iter([request]), timeout=5)]
+            assert replies[-1].status == "succeeded", replies
+            assert status(Path.cwd())["stop_cause"] == "rap_stop"
+            from sim_episode import target
+            arm = target(dict(operation="grip", arm="left", opening=0.5), worker.arms)
+            request = pb.WriteInput(request_id="after-stop", targets=[arm])
+            replies = [m async for m in client.write(iter([request]), timeout=5)]
+            assert replies[-1].status != "succeeded", replies
+            assert worker.state["physics_step"] == 0
+            original = worker.call
+            worker.call = Mock(side_effect=EOFError("missing stop receipt"))
+            try:
+                adapter.stop()
+            except EOFError:
+                pass
+            else:
+                raise AssertionError("reported stop with no worker receipt")
+            finally:
+                worker.call = original
+    finally:
+        await server.stop(0)
+        await runtime.close()
+asyncio.run(check())
+"""
+
+
+SETUP = """
 import base64
 import json
 from pathlib import Path
@@ -122,6 +176,9 @@ except ValueError:
     pass
 else:
     raise AssertionError('unexpected reset')
+"""
+
+STAGED = SETUP + """
 env = Env.__new__(Env)
 env.steps, env.seed, env.task, env.episode_num = 0, spec['seed'], spec['task'], 0
 env.env = SimpleNamespace(eval_success=False, take_action_cnt=0, step_lim=800,
@@ -157,6 +214,18 @@ rows = [json.loads(s) for s in Path('motion.jsonl').read_text().splitlines()]
 assert [r['step'] for r in rows if r['event']=='feedback' and r['action']=='arm'] == [252, 262]
 assert status(Path.cwd())['judgment']['success'] is False
 assert status(Path.cwd())['judgment']['completion'] == 'target_reached'
+# Stop is observable even while the simulated worker is busy on a long plan.
+from rap.adapters.robotwin.sim_watch import request_stop
+env.env.scene.step.side_effect = lambda: request_stop(Path.cwd()) if env.steps == 264 else None
+try:
+    adapter.execute([{'action': {'completion': 'target_reached'}}], ActionContext('cut'))
+except RuntimeError as exc:
+    assert "episode stopped" in str(exc)
+else:
+    raise AssertionError('continued after stop')
+assert env.steps == 265
+assert status(Path.cwd())['judgment'] is None
+assert status(Path.cwd())['stop_cause'] == 'operator'
 wrong = Worker(spec)
 wrong.state['seed'] += 1
 try:

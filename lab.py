@@ -123,7 +123,7 @@ def prepare_sim(args, spec, out):
         folder = out / mode
         subprocess.run([sys.executable, str(ROOT / "motion_probe.py"), mode,
                         "--case", spec["case"], "--planner", args.planner, "--device", args.device,
-                        "--out", str(folder), "--sim-write"], check=True, cwd=ROOT)
+                        "--out", str(folder), "--sim-write", "--quiet"], check=True, cwd=ROOT)
         result = json.loads((folder / "diagnosis.json").read_text(encoding="utf8"))
         if result.get("passed") is not True:
             raise RuntimeError(f"{mode} diagnostic failed")
@@ -133,8 +133,45 @@ def prepare_sim(args, spec, out):
         reference = reset
     (out / "reference.json").write_text(json.dumps({**spec, **reference}), encoding="utf8")
     print(f"Read status with: {sys.executable} sim_watch.py {out}", flush=True)
-    print("Only after connecting this simulator in a new XR Brain session, submit once:", flush=True)
-    print(spec["instruction"], flush=True)
+
+
+def launch_monitored(command, env, out, spec, args):
+    """Start the private worker first. Release the prompt only after readiness."""
+    from sim_watch import check_window, request_stop
+    with subprocess.Popen(command, cwd=ROOT, env=env) as server:
+        try:
+            until = time.monotonic() + 930
+            while not (out / "rap_listening").is_file():
+                if server.poll() is not None or time.monotonic() >= until:
+                    raise RuntimeError("RoboTwin failed to start; inspect worker.log")
+                time.sleep(.25)
+            deadline = int((out / "reset_verified").read_text(encoding="ascii"))
+            check_window(out, deadline)
+            if server.poll() is not None:
+                raise RuntimeError("simulator exited after reset")
+            if args.platform_python:
+                # Keep the caller's platform environment, separate from the staged RAP import path.
+                with (out / "platform-check.jsonl").open("x", encoding="utf8") as log:
+                    subprocess.run([args.platform_python, str(ROOT / "check_rap_pair.py"), "--strict"],
+                                   cwd=ROOT, check=True, timeout=240, stdout=log)
+                if server.poll() is not None or (out / "STOP").exists():
+                    raise RuntimeError("simulator stopped during preflight")
+                check_window(out, deadline)
+                (out / "platform_verified").touch(exist_ok=False)
+                print("Verified direct, platform and idle gateway reads.", flush=True)
+            else:
+                print("Platform not probed. Verify the local simulator and idle gateway in XR.", flush=True)
+            print("Submit once in a fresh XR simulation session:", flush=True)
+            print(spec["instruction"], flush=True)
+            return server.wait()
+        finally:
+            if server.poll() is None:
+                request_stop(out, "launcher_exit")
+                server.terminate()
+                try:
+                    server.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    server.kill()
 
 
 def main():
@@ -158,6 +195,8 @@ def main():
                       help='Check fresh starts and monitor one RoboTwin episode (requires --sim-write)')
     twin.add_argument('--motion-window-s', type=int,
                       help='Lock subsequent writes on replies this late (continuous only, default 30)')
+    twin.add_argument('--episode-window-s', type=int, help='Seconds from verified reset (default 1200)')
+    twin.add_argument('--platform-python', help='Absolute Python path with xrapi for live platform checks')
     dex = cmd.add_parser('dex')
     dex.add_argument('--task', choices=['hammer_nail', 'bimanual_photograph',
                                       'bimanual_microwave_cook'], default='hammer_nail')
@@ -181,10 +220,18 @@ def main():
             parser.error('--continuous requires --sim-write and a known sorting or packing case')
         if args.motion_window_s is not None and (not args.continuous or not 1 <= args.motion_window_s < 300):
             parser.error('--motion-window-s requires --continuous and 1..299 seconds')
+        if args.episode_window_s is not None and (not args.continuous or args.episode_window_s < 1):
+            parser.error('--episode-window-s requires --continuous and positive seconds')
+        if args.platform_python is not None:
+            py = Path(args.platform_python)
+            if not args.continuous or not py.is_absolute() or not py.is_file():
+                parser.error('--platform-python needs --continuous and an absolute interpreter path')
         if args.continuous:
             args.motion_window_s = args.motion_window_s or 30
+            args.episode_window_s = args.episode_window_s or 1200
         vars(args).update(spec)
-        print(json.dumps(dict(**spec, planner=args.planner), ensure_ascii=False), file=sys.stderr)
+        if not args.continuous or args.dry_run:
+            print(json.dumps(dict(**spec, planner=args.planner), ensure_ascii=False), file=sys.stderr)
     out = ROOT / 'runs' / f'{args.action}-{args.task}-{time.time_ns()}'
     env = os.environ.copy()
     if args.action == 'robotwin':
@@ -214,8 +261,10 @@ def main():
     (out / 'launch.json').write_text(json.dumps(meta, indent=2), encoding='utf8')
     if args.action == 'robotwin' and args.continuous:
         from sim_budget import monitor
-        monitor(out / 'runtime', args.motion_window_s)
+        monitor(out / 'runtime', args.motion_window_s, episode_s=args.episode_window_s,
+                require_platform=bool(args.platform_python))
         prepare_sim(args, spec, out)
+        raise SystemExit(launch_monitored(command, env, out, spec, args))
     raise SystemExit(subprocess.call(command, cwd=cwd, env=env))
 
 

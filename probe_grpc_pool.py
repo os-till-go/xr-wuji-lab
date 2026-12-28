@@ -7,9 +7,9 @@ import time
 import grpc
 
 
-def ping(channel):
+def ping(channel, timeout=1):
     try:
-        reply = channel.unary_unary("/probe/ping")(b"ping", timeout=1)
+        reply = channel.unary_unary("/probe/ping")(b"ping", timeout=timeout)
         return "ok" if reply == b"ping" else "unexpected"
     except grpc.RpcError as error:
         return error.code().name
@@ -20,8 +20,9 @@ def experiment():
         reservation.bind(("127.0.0.1", 0))
         address = "127.0.0.1:%d" % reservation.getsockname()[1]
         with grpc.insecure_channel(address) as held:
-            if ping(held) != "UNAVAILABLE":
-                raise RuntimeError("Expected a closed listener")
+            initial = ping(held, timeout=5)
+            if initial != "UNAVAILABLE":
+                raise RuntimeError(f"Closed listener returned {initial}; backoff test inconclusive")
             reservation.close()
             with ThreadPoolExecutor(max_workers=1) as pool:
                 server = grpc.server(pool)

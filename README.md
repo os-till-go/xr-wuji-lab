@@ -4,6 +4,8 @@
 
 **从 [分类抓取实验单](docs/SORTING.md) 开始。** 默认 B01，RoboTwin 的 `blocks_ranking_rgb / demo_randomized / 100000`。先验证初态、关节和末端动作，再用 XR Brain 跑完整任务。
 
+**[下一轮实验机操作单](docs/NEXT_RUN.md)**　先测 C03、C04、C05，再回归 B02。连续模式新增 1200 秒整局写入时限。传入 `--platform-python` 可在首写前核对真实平台状态与网关。沿用站点旧 runtime 的队列需要切换启动入口。
+
 **[仿真连续运行与中断排查](docs/SORTING.md#连续运行一局)**　已配置的仿真机可用 `python lab.py robotwin --case B01 --sim-write --continuous` 一次完成关节、抬升检查并启动新局。当前会话授权与指令提交在 XR Brain 中完成。只读进度见 `sim_watch.py`。
 
 **[Phase 2 · 四组模型对照](experiments/phase2/README.md)**　在相同初态下交叉比较 GPT / RUA-R1 决策与 π0.5 / Ora 执行。先核验接入，再做 B01、C01 共 8 局。其余组合按结果选做。[首轮清单](experiments/phase2/core_trials.csv) 仅为计划。

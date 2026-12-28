@@ -3,7 +3,7 @@ import json
 import time
 
 
-def check_platform(mcp):
+def check_platform(mcp, strict=False):
     result = mcp("tools/call", dict(name="rap", arguments=dict(op="status")))
     reply = result["result"]
     data = json.loads(reply["content"][0]["text"])
@@ -11,12 +11,36 @@ def check_platform(mcp):
         reason = ("connection refused" if "connection refused" in
                   str(data).lower() else "status unavailable")
         raise RuntimeError(reason)
+    if strict:
+        if data.get("runtime") != "wuji-lab-sim":
+            raise RuntimeError("unexpected platform runtime")
+        require_healthy(data["status"])
 
 
-def check_pair(local_status, mcp):
+def require_healthy(state):
+    if (state.get("healthy") is not True or state.get("busy") is not False
+            or state.get("control_error") != ""):
+        raise RuntimeError("runtime unavailable or busy")
+
+
+def check_gateway(mcp):
+    from check_gateway import blockers
+    reply = mcp("tools/call", dict(name="rap", arguments=dict(op="action_status")))["result"]
+    if reply.get("isError") or blockers(json.loads(reply["content"][0]["text"])):
+        raise RuntimeError("gateway not idle or stop unconfirmed")
+
+
+def validate_machines(machines):
+    enabled = [m for m in machines if m.get("enabled")]
+    if [(m.get("id"), m.get("address")) for m in enabled] != [
+            ("wuji-lab-sim", "127.0.0.1:50055")]:
+        raise RuntimeError("expected only the local simulation")
+
+
+def check_pair(local_status, mcp, *, strict=False):
     """Bracket the platform request with direct probes. Never dispatch actions."""
     for label, probe in (("local_before", local_status),
-                         ("platform", lambda: check_platform(mcp)),
+                         ("platform", lambda: check_platform(mcp, strict)),
                          ("local_after", local_status)):
         start = time.monotonic()
         try:
@@ -30,16 +54,22 @@ def check_pair(local_status, mcp):
                    unix=time.time())
 
 
-def wait_ready(local_status, mcp, validate, record, sleep=time.sleep):
+def wait_ready(local_status, mcp, validate, record, sleep=time.sleep, *, strict=False):
     """Only retry platform refusals bracketed by healthy live reads."""
     for delay in (0, 1, 2, 4, 8, 16, 30, 30, 30):
         sleep(delay)
         validate()
-        rows = list(check_pair(local_status, mcp))
+        rows = list(check_pair(local_status, mcp, strict=strict))
         record(rows)
         states = [row["status"] for row in rows]
         if states != ["ok", "refused", "ok"]:
-            return states == ["ok"] * 3
+            if states != ["ok"] * 3:
+                return False
+            if strict:
+                validate()
+                check_gateway(mcp)
+                validate()
+            return True
     return False
 
 
@@ -52,18 +82,25 @@ if __name__ == "__main__":
 
     endpoint = "127.0.0.1:50055"
 
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--strict", action="store_true", help="Check runtime health and idle action slot")
+    args = parser.parse_args()
+
     def validate():
-        enabled = [m for m in xrapi.machines() if m.get("enabled")]
-        if [(m.get("id"), m.get("address")) for m in enabled] != [
-            ("wuji-lab-sim", endpoint)
-        ]:
-            sys.exit("Expected only the local simulation")
+        validate_machines(xrapi.machines())
 
     def direct():
-        with grpc.insecure_channel(endpoint) as channel:
-            RapTransport(channel, address=endpoint).status(3)
+        with grpc.insecure_channel(endpoint, options=(("grpc.use_local_subchannel_pool", 1),)) as channel:
+            state = RapTransport(channel, address=endpoint).status(3)
+            if args.strict:
+                require_healthy(dict(healthy=state.healthy, busy=state.busy, control_error=state.control_error))
 
     def record(rows):
         print(json.dumps(rows), flush=True)
 
-    sys.exit(int(not wait_ready(direct, xrapi.init.mcp, validate, record)))
+    try:
+        passed = wait_ready(direct, xrapi.init.mcp, validate, record, strict=args.strict)
+    except Exception as exc:
+        sys.exit(f"Hold: platform or gateway preflight failed ({type(exc).__name__})")
+    sys.exit(int(not passed))

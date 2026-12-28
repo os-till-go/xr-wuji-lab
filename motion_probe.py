@@ -103,6 +103,7 @@ def main():
     p.add_argument("--reference", type=Path, help="Local reset_fingerprint.json")
     p.add_argument("--from-run", type=Path, help="A new sim_episode diagnostic directory")
     p.add_argument("--out", type=Path, help="New diagnostic directory")
+    p.add_argument("--quiet", action="store_true", help="Do not print the task before preflight")
     p.add_argument("--dry-run", action="store_true")
     args = p.parse_args()
     if (args.mode == "replay") != bool(args.from_run):
@@ -110,7 +111,8 @@ def main():
     if args.mode != "reset" and not (args.sim_write or args.dry_run):
         p.error("use --sim-write for a single isolated simulator action")
     spec = select(args.case)
-    print(json.dumps(dict(**spec, mode=args.mode, planner=args.planner)), flush=True)
+    if not args.quiet:
+        print(json.dumps(dict(**spec, mode=args.mode, planner=args.planner)), flush=True)
     if args.dry_run:
         return
     out = args.out.resolve() if args.out else ROOT / "runs" / f"probe-{args.case}-{args.mode}-{args.planner}-{time.time_ns()}"

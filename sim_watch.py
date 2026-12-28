@@ -16,8 +16,31 @@ def memory():
     return None
 
 
+def request_stop(folder, cause="operator"):
+    """An irreversible, per-run marker shared by the adapter and physics worker."""
+    marker = folder / "STOP"
+    try:
+        with marker.open("x", encoding="utf8") as f:
+            json.dump(dict(cause=cause, unix_ns=time.time_ns(), mono_ns=time.monotonic_ns()), f)
+    except FileExistsError:
+        pass
+
+
+def check_window(folder, deadline_ns):
+    try:
+        (folder / "STOP").stat()
+    except FileNotFoundError:
+        pass
+    else:
+        raise RuntimeError("episode stopped; no more simulation writes")
+    if deadline_ns and time.monotonic_ns() >= deadline_ns:
+        request_stop(folder, "episode_timeout")
+        raise TimeoutError("episode deadline reached")
+
+
 class Trace:
-    def __init__(self, folder, action):
+    def __init__(self, folder, action, deadline_ns=None):
+        self.deadline_ns = deadline_ns
         self.path = folder / "motion.jsonl"
         self.action = action
 
@@ -27,6 +50,13 @@ class Trace:
         with self.path.open("a", encoding="utf8") as f:
             f.write(json.dumps(row, allow_nan=False) + "\n")
 
+    def checkpoint(self, step):
+        try:
+            check_window(self.path.parent, self.deadline_ns)
+        except (RuntimeError, OSError):
+            self.emit("interrupted", step=step)
+            raise
+
     def tick(self, step):
         if step % 100 == 0:
             self.emit("progress", step=step, available_kib=memory())
@@ -34,12 +64,13 @@ class Trace:
 
 def run_worker(env, params):
     """Persist the native verdict inside the worker before sending its reply."""
-    trace = Trace(Path(__file__).resolve().parents[4], params["lab_action"])
+    trace = Trace(Path(__file__).resolve().parents[4], params["lab_action"], params.get("lab_deadline_ns"))
     env.lab_trace = trace
     before = env.steps
     action_count = env.env.take_action_cnt
     trace.emit("worker_start", step=before, available_kib=memory())
     try:
+        trace.checkpoint(before)
         result = env.execute(params["targets"])
     except ValueError as exc:
         # A confirmed rejection before stepping (e.g. IK) can be replanned.
@@ -56,7 +87,10 @@ def run_worker(env, params):
 
 class Gate:
     """One serialized RAP motion. A late reply cannot re-enable an uncertain run."""
-    def __init__(self, folder, window):
+    def __init__(self, folder, window, episode_s=1200, require_platform=False):
+        self.deadline_ns = None
+        self.episode_s = episode_s
+        self.require_platform = require_platform
         self.folder, self.window = folder, window
         self.blocked = False
         self.seen = set()
@@ -87,9 +121,24 @@ class Gate:
                 raise ValueError(f"reset image mismatch: {view}")
         if snap["arms"] != expected["arms"]:
             raise ValueError("reset arm state mismatch")
-        Trace(self.folder, None).emit("ready", window_s=self.window, available_kib=memory())
+        self.deadline_ns = time.monotonic_ns() + self.episode_s * 1_000_000_000
+        Trace(self.folder, None).emit("ready", window_s=self.window, episode_s=self.episode_s,
+                                      require_platform=self.require_platform, available_kib=memory())
+        with (self.folder / "reset_verified").open("x", encoding="ascii") as f:
+            f.write(str(self.deadline_ns))
+
+    def listening(self):
+        check_window(self.folder, self.deadline_ns)
+        (self.folder / "rap_listening").touch(exist_ok=False)
+
+    def stop(self):
+        self.blocked = True
+        request_stop(self.folder, "rap_stop")
 
     def execute(self, worker, targets, context):
+        check_window(self.folder, self.deadline_ns)
+        if self.require_platform and not (self.folder / "platform_verified").is_file():
+            raise RuntimeError("platform preflight incomplete")
         if self.blocked:
             raise RuntimeError("simulation write locked; inspect motion.jsonl, do not resend")
         key = context.request_id or context.action_id
@@ -102,15 +151,20 @@ class Gate:
         start = time.monotonic()
         trace.emit("dispatch", request_id=context.request_id, window_s=self.window)
         try:
-            result = worker.call("execute", targets=targets, lab_action=context.action_id)
+            check_window(self.folder, self.deadline_ns)
+            result = worker.call("execute", targets=targets, lab_action=context.action_id,
+                                 lab_deadline_ns=self.deadline_ns)
+            check_window(self.folder, self.deadline_ns)
             elapsed = time.monotonic() - start
             rejected = "lab_rejected" in result
             if not rejected and result.get("completion") not in ("not_reached", "commands_sent", "target_reached"):
                 raise RuntimeError("unrecognized worker reply")
         except Exception as exc:
+            request_stop(self.folder, "uncertain_reply")
             trace.emit("locked", cause=type(exc).__name__, channel_closed=getattr(worker, "closed", False))
             raise
         if context.cancelled.is_set() or elapsed >= self.window:
+            request_stop(self.folder, "cancelled" if context.cancelled.is_set() else "late_reply")
             trace.emit("locked", cause="cancelled" if context.cancelled.is_set() else "late_reply",
                        elapsed_s=elapsed)
             raise TimeoutError("motion window closed; inspect native judgment, do not resend")
@@ -136,7 +190,16 @@ def status(folder):
             last = row
     if not last:
         raise ValueError("no motion events")
-    result = dict(last=last, judgment=judgment)
+    result = dict(last=last, judgment=judgment, stop_requested=(folder / "STOP").exists(),
+                  platform_verified=(folder / "platform_verified").is_file())
+    if result["stop_requested"]:
+        try:
+            stop = json.loads((folder / "STOP").read_text(encoding="utf8"))
+            result["stop_cause"] = stop["cause"]
+            if judgment:
+                result["judgment_after_stop"] = judgment["mono_ns"] >= stop["mono_ns"]
+        except (OSError, ValueError, KeyError):
+            result["stop_cause"] = "unknown"
     if start:
         result["request_id"] = start["request_id"]
         if last["event"] not in ("locked", "reply"):
@@ -148,4 +211,10 @@ def status(folder):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Read local telemetry without calling the worker")
     parser.add_argument("folder", type=Path)
-    print(json.dumps(status(parser.parse_args().folder), indent=2))
+    parser.add_argument("--stop", action="store_true", help="Latch this monitored simulator run only")
+    args = parser.parse_args()
+    if args.stop:
+        if not (args.folder / "reset_verified").is_file():
+            parser.error("expected a monitored simulation run")
+        request_stop(args.folder)
+    print(json.dumps(status(args.folder), indent=2))

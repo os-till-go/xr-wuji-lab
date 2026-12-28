@@ -33,6 +33,8 @@ python motion_probe.py lift --case B01 --planner curobo --sim-write
 
 ### 连续运行一局
 
+使用实验机工作台时优先按[本轮操作单](NEXT_RUN.md)加上 `--platform-python`。下方基础命令仅校验本地模拟器。两个入口均以 `--continuous` 启用停止标记与整局时限。
+
 先在已配置 RoboTwin 的 Linux 仿真机激活项目环境。保留现场的独立录像和 Brain 事件采集，输出目录用绝对路径。确认没有旧任务占用 50055，未确认的历史写入不要重发。
 
 ```bash
@@ -47,7 +49,7 @@ python lab.py robotwin --case B01 --planner mplib_RRT --sim-write --continuous
 
 ### 怎么查停在哪
 
-另开终端运行启动器打印的 `python sim_watch.py /绝对路径/本次运行目录`。只读本地 `motion.jsonl`，不占用仿真通道。每次调用按 RAP 的 `action`（操作 ID）和 `request_id` 核对。Brain 工具调用编号需用平台日志另行关联。
+另开终端运行启动器打印的 `python sim_watch.py /绝对路径/本次运行目录`。默认只读本地 `motion.jsonl` 和本局状态文件，不占用仿真通道。每次调用按 RAP 的 `action`（操作 ID）和 `request_id` 核对。Brain 工具调用编号需用平台日志另行关联。
 
 | 最后一项 | 含义和处理 |
 |---|---|
@@ -76,5 +78,5 @@ python lab.py robotwin --case B01 --planner mplib_RRT --sim-write
 ## 4. 怎么对照
 
 - 记录每局任务、模型和执行方式、版本、seed、原文摘要、三视角、机器人型号与起始状态、场景核验、动作请求数、物理步、首次达标时间、干预与停止原因。使用模拟器原生成功标记，失败和未知分别记录。
-- 以首个可用观测为计时起点，单列 1200 秒内首次达标。该时间窗用来复核结果，启动器不自动终止任务。原生步限与秒数分开。XR worker 按整次动作推进 take_action_cnt，一次动作可跨多个 4 ms 物理步。不能直接与按控制步计数的 VLA 比较步数或宣称等预算。
+- 以首个可用观测为计时起点，单列 1200 秒内首次达标。连续模式默认从正式局复位验证后计 1200 秒，可用 `--episode-window-s` 调整诊断时限。到期拒绝新运动并在物理步边界停止推进，不会自动关闭 Brain 会话。原生步限与秒数分开。XR worker 按整次动作推进 take_action_cnt，一次动作可跨多个 4 ms 物理步。不能直接与按控制步计数的 VLA 比较步数或宣称等预算。
 - 相同任务、指令和种子只说明参数对齐。实际场景、机器人或计时口径未核实时单列为工程验证。XR 大脑直控与 VLA 加监测属于不同执行路线，比较的是整套系统。验证纠偏增益还需固定同一 VLA 和控制器，只改变是否允许干预。

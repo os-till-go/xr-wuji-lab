@@ -50,10 +50,12 @@ def private_adapter(package, source_root):
     return module.RobotwinAdapter
 
 
-def monitor(source_root, window):
+def monitor(source_root, window, *, episode_s=1200, require_platform=False):
     """Instrument only the private server tree created by stage()."""
     if type(window) is not int or not 1 <= window < 300:
         raise ValueError("expected a motion window below the worker socket timeout")
+    if type(episode_s) is not int or episode_s < 1 or type(require_platform) is not bool:
+        raise ValueError("invalid simulation episode settings")
     folder = source_root / "rap/adapters/robotwin"
     shutil.copyfile(Path(__file__).with_name("sim_watch.py"), folder / "sim_watch.py")
 
@@ -67,11 +69,32 @@ def monitor(source_root, window):
         compile(source, str(path), "exec")
         path.write_text(source, encoding="utf8")
 
+    # Explicit RAP Stop, including when idle. Ordinary per-action error cleanup
+    # calls _stop_backend directly and must still allow replanning after an IK miss.
+    anchor = "        # Keep the resource reserved until this stop has checked the cleanup result."
+    edit("../../runtime.py", [
+        (anchor, """        gate = getattr(self.motion, "lab_gate", None)
+        if gate is not None:
+            gate.stop()
+""" + anchor),
+    ])
+    # Do not probe during reset: the RAP listener is not bound yet.
+    anchor = "        if debug_console:\n            for device in runtime.io.devices:"
+    edit("../../server.py", [
+        (anchor, """        runtime.motion.lab_gate.listening()
+""" + anchor),
+    ])
     edit("adapter.py", [
         ("        self.worker = worker", f"""        self.worker = worker
         from .sim_watch import Gate
-        self.lab_gate = Gate(Path(__file__).resolve().parents[4], {window})
+        self.lab_gate = Gate(Path(__file__).resolve().parents[4], {window}, {episode_s}, {require_platform})
         self.lab_gate.check_start(worker)"""),
+        ('''            self.worker.call("stop")
+        except Exception:
+            pass''', '''            self.worker.call("stop")
+        except Exception:
+            self.lab_gate.stop()
+            raise'''),
         ('result = self.worker.call("execute", targets=targets)',
          'result = self.lab_gate.execute(self.worker, targets, context)'),
         ('        if task and task != self.task:',
@@ -80,7 +103,10 @@ def monitor(source_root, window):
     edit("worker.py", [
         ('                    result = env.execute(params["targets"])',
          '                    from .sim_watch import run_worker\n                    result = run_worker(env, params)'),
-        ('        env.take_action_cnt += 1', '''        self.lab_trace.emit("plan", step=self.steps, planned=count,
+        ('        for i in range(budget):', '''        for i in range(budget):
+            self.lab_trace.checkpoint(self.steps)'''),
+        ('        env.take_action_cnt += 1', '''        self.lab_trace.checkpoint(self.steps)
+        self.lab_trace.emit("plan", step=self.steps, planned=count,
                             settle=settle, budget=budget, wait=wait)
         env.take_action_cnt += 1'''),
         ('            self.steps += 1', '''            self.steps += 1
