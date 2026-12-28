@@ -32,6 +32,46 @@ def patched(source):
         raise ValueError("review arm snapshot")
     source = source.replace(original, '''arms={arm: dict(self.state(arm)["arm"], episode_id=str(self.episode_num),
                                     simulation_step=self.steps) for arm in arms})''')
+    # XR decision_feedback consumes per-arm arrival flags in the action receipt.
+    # Derive them from the native convergence checks, without asserting grasp.
+    start = source.index("    def _feedback(self, targets):")
+    end = source.index("    def plan(", start)
+    feedback = source[start:end]
+    for before, after in (
+        ('        feedback, residuals = {}, {}',
+         '        feedback, residuals = {}, {}\n        arm_checks, gripper_checks = {}, {}'),
+        ('            state = feedback[arm] = self.state(arm)["arm"]',
+         '            state = feedback[arm] = dict(self.state(arm)["arm"])'),
+        ('            err = residuals[arm] = {}',
+         '            err = residuals.setdefault(arm, {})'),
+        ('                reached &= p <= POSITION_TOLERANCE_M and r <= ORIENTATION_TOLERANCE_RAD',
+         '                check = p <= POSITION_TOLERANCE_M and r <= ORIENTATION_TOLERANCE_RAD\n'
+         '                arm_checks.setdefault(arm, []).append(bool(check))\n'
+         '                reached &= check'),
+        ('                reached &= e <= JOINT_TOLERANCE_RAD',
+         '                check = e <= JOINT_TOLERANCE_RAD\n'
+         '                arm_checks.setdefault(arm, []).append(bool(check))\n'
+         '                reached &= check'),
+        ('                reached &= e <= GRIPPER_TOLERANCE',
+         '                check = e <= GRIPPER_TOLERANCE\n'
+         '                gripper_checks.setdefault(arm, []).append(bool(check))\n'
+         '                reached &= check'),
+        ('        return dict(feedback=feedback, errors=residuals, target_reached=reached)',
+         '''        for arm, state in feedback.items():
+            state.update(residuals[arm])
+            if arm in arm_checks:
+                state["arm_reached"] = all(arm_checks[arm])
+            if arm in gripper_checks:
+                state["gripper_reached"] = all(gripper_checks[arm])
+            checks = arm_checks.get(arm, []) + gripper_checks.get(arm, [])
+            if checks:
+                state["reached"] = all(checks)
+        return dict(feedback=feedback, errors=residuals, target_reached=bool(reached))'''),
+    ):
+        if feedback.count(before) != 1:
+            raise ValueError("review native convergence feedback")
+        feedback = feedback.replace(before, after)
+    source = source[:start] + feedback + source[end:]
     return source.replace(guard, '''        limit = getattr(planner, "plan_step_lim", None)
         if limit is None and type(planner).__name__ == "CuroboPlanner":
             limit = 2500  # local simulation ceiling, 10 seconds at 250 Hz
