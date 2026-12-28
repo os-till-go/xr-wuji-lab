@@ -1,0 +1,103 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from shutdown_guard import ADDRESS, audit, first_stop_allowed, terminal_stop
+from sim_watch import Gate, Trace, request_stop
+from test_ready import idle
+
+
+class Shutdown(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.job = Path(tmp.name)
+        self.run = self.job / "run"
+        self.run.mkdir()
+        self.slot = dict(idle(), stop_epoch=3)
+        self.save("out.json", str(self.run))
+        self.save("gateway-pre-send.json", self.slot)
+        self.save("after.json", self.slot)
+        self.save("accepted.json", {"accepted": True})
+        self.save("events.jsonl", {"event": {"seq": 0, "type": "turn/end"}})
+        self.save("closed.json", [{"event": {"type": "permission/preset",
+                                            "data": {"preset": "workspace-write"}}}])
+        Trace(self.run, None).emit("ready")
+        self.receipt = dict(ok=True, terminal=True, outcome="terminal", pending=False,
+                            blocked=False, stop_unconfirmed=False, dispatched=True,
+                            stop_epoch=4, request_id="one", safe_stop=dict(ok=True, pending=False),
+                            gateway=self.slot["gateway"])
+
+    def save(self, name, value):
+        (self.job / name).write_text(json.dumps(value), encoding="utf8")
+
+    def test_turn_end_with_matched_motion(self):
+        trace = Trace(self.run, "a")
+        trace.emit("dispatch")
+        trace.emit("judgment")
+        trace.emit("reply")
+        request_stop(self.run, "turn_end")
+        self.assertEqual(audit(self.job, self.run), [])
+        self.save("after.json", dict(self.slot, stop_epoch=4))
+        self.assertIn("gateway_epoch_changed", audit(self.job, self.run))
+
+    def test_rap_stop_precedes_cleanup(self):
+        Gate(self.run, 30).stop()
+        self.assertFalse(first_stop_allowed(self.run, self.slot))
+        self.assertIn("stop_unconfirmed", audit(self.job, self.run))
+
+    def test_inbound_after_local_stop(self):
+        request_stop(self.run, "episode_timeout")
+        self.assertTrue(first_stop_allowed(self.run, self.slot))
+        Gate(self.run, 30).stop()
+        self.assertFalse(first_stop_allowed(self.run, self.slot))
+        self.assertEqual(json.loads((self.run / "STOP").read_text())["cause"], "episode_timeout")
+
+    def test_unknown_tool_result_cannot_trigger_another_stop(self):
+        request_stop(self.run, "unknown_ack")
+        self.assertFalse(first_stop_allowed(self.run, self.slot))
+        self.assertIn("uncertain_receipt", audit(self.job, self.run))
+
+    def test_no_stop_when_gateway_uncertain(self):
+        request_stop(self.run, "operator")
+        for patch in [dict(stopping=True), dict(available=False), dict(stop_unconfirmed=True),
+                      dict(reservation_revoked=True), dict(address="other")]:
+            bad = dict(self.slot, gateway=dict(self.slot["gateway"], **patch))
+            self.assertFalse(first_stop_allowed(self.run, bad))
+        for slot in [{}, None, dict(self.slot, outcome="unknown"), dict(self.slot, blocked=True)]:
+            self.assertFalse(first_stop_allowed(self.run, slot))
+
+    def test_confirmed_only_for_current_epoch(self):
+        request_stop(self.run, "episode_timeout")
+        self.save("stop.intent", 1)
+        self.save("stop.receipt", self.receipt)
+        self.save("after.json", dict(self.slot, stop_epoch=4))
+        self.assertEqual(audit(self.job, self.run), [])
+        self.save("stop.receipt", dict(self.receipt, stop_epoch=3))
+        self.assertIn("wrong_stop_epoch", audit(self.job, self.run))
+        for key in self.receipt:
+            self.assertFalse(terminal_stop({k: v for k, v in self.receipt.items() if k != key}), key)
+
+    def test_c04_missing_receipt_and_release(self):
+        request_stop(self.run, "rap_stop")
+        self.save("stop.intent", 1)
+        (self.job / "after.json").unlink()
+        self.assertEqual(audit(self.job, self.run), ["stop_unconfirmed", "gateway_release_missing"])
+        self.save("after.json", self.slot)
+        self.assertIn("stop_unconfirmed", audit(self.job, self.run))
+
+    def test_motion_identity_and_stop_boundary(self):
+        Trace(self.run, "one").emit("dispatch")
+        Trace(self.run, "two").emit("reply")
+        request_stop(self.run, "turn_end")
+        self.assertIn("unmatched_reply", audit(self.job, self.run))
+
+    def test_no_teardown_with_post_stop_dispatch_or_damaged_evidence(self):
+        request_stop(self.run, "turn_end")
+        Trace(self.run, "one").emit("dispatch")
+        self.assertIn("invalid_dispatch", audit(self.job, self.run))
+        self.save("out.json", str(self.job))
+        self.assertIn("wrong_run", audit(self.job, self.run))
+        self.save("events.jsonl", None)
+        self.assertIn("incomplete_evidence", audit(self.job, self.run))

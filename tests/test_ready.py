@@ -24,7 +24,7 @@ def idle():
     return dict(ok=True, busy=False, accepting_actions=True, ownership_known=True,
                 paused=False, human_hold=False, blocked=False, stop_unconfirmed=False,
                 outcome="idle", active_task_id=None, active_request_id=None, active_action_id=None,
-                gateway=dict(available=True, owner=None, request_id=None, reservation=None,
+                gateway=dict(available=True, address="127.0.0.1:50055", reservation_revoked=False, owner=None, request_id=None, reservation=None,
                              holder=None, stopping=False, blocked="", stop_unconfirmed=False))
 
 

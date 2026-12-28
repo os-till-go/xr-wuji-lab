@@ -24,9 +24,9 @@ def require_healthy(state):
 
 
 def check_gateway(mcp):
-    from check_gateway import blockers
+    from shutdown_guard import slot_errors
     reply = mcp("tools/call", dict(name="rap", arguments=dict(op="action_status")))["result"]
-    if reply.get("isError") or blockers(json.loads(reply["content"][0]["text"])):
+    if reply.get("isError") or slot_errors(json.loads(reply["content"][0]["text"])):
         raise RuntimeError("gateway not idle or stop unconfirmed")
 
 
@@ -39,19 +39,13 @@ def validate_machines(machines):
 
 def prelaunch(machines, mcp):
     """Read the platform slot without contacting or replacing its RAP endpoint."""
-    from check_gateway import blockers
+    from shutdown_guard import slot_errors
     validate_machines(machines())
     reply = mcp("tools/call", dict(name="rap", arguments=dict(op="action_status")))["result"]
     if reply.get("isError"):
         raise RuntimeError("gateway status unavailable")
     status = json.loads(reply["content"][0]["text"])
-    problems = blockers(status)
-    if not problems:
-        gateway = status["gateway"]
-        if gateway.get("address") != "127.0.0.1:50055":
-            problems.append("gateway.address")
-        if gateway.get("reservation_revoked") is not False:
-            problems.append("gateway.reservation_revoked")
+    problems = slot_errors(status)
     validate_machines(machines())
     return problems
 

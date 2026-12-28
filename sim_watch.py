@@ -134,6 +134,12 @@ class Gate:
     def stop(self):
         self.blocked = True
         request_stop(self.folder, "rap_stop")
+        # The first STOP cause is immutable. Record a later inbound RAP Stop
+        # separately so a local timeout cannot mask an in-flight platform stop.
+        try:
+            (self.folder / "rap_stop_seen").touch(exist_ok=False)
+        except FileExistsError:
+            pass
 
     def execute(self, worker, targets, context):
         check_window(self.folder, self.deadline_ns)
