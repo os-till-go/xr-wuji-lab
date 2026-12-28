@@ -2,6 +2,10 @@
 
 目标是确认**一个指令能持续执行，整局停止后不会再推进新动作**。当前使用 XR Brain 直控 RoboTwin，保留相同模型、评测原文、种子与原生裁判。这轮不启动 Phase 2，不连接真机。
 
+## 12 月 28 日 14:26 更新
+
+C03、C04 已各受理一次，C04 停止未确认。**暂停正式队列，禁止重发、清除 STOP 或用新实例覆盖旧端点。** 先核清旧会话、停止回执和网关释放证据。下面的正式启动示例只适用于解除阻塞后确认未发的初态。参见[位姿兼容与隔离验证](reports/xr-tcp-check-20261228.md)。
+
 ## 实验机直接运行
 
 在实验机的项目根目录激活原有 lab 环境，沿用已配置的 `ROBOTWIN_ROOT` 和 `ROBOTWIN_PYTHON`。平台服务和仿真服务必须在同一台机器，平台只启用 `wuji-lab-sim`，地址为 `127.0.0.1:50055`。先确认没有旧队列在途、没有第二个进程占用该端口。
@@ -12,15 +16,21 @@ git submodule update --init
 python -m unittest discover -s tests
 ```
 
-用夜间队列中能导入 `xrapi` 和 `cerebellum_robot` 的解释器绝对路径设置 `XR_PLATFORM_PYTHON`。若桥接模块在队列目录，把该目录加入平台可见的 PYTHONPATH。不要把 site 文件、凭据或日志提交到 GitHub。先验证导入，再启动一个新实例。
+用夜间队列中能导入 `xrapi` 和 `cerebellum_robot` 的解释器绝对路径设置 `XR_PLATFORM_PYTHON`。若桥接模块在队列目录，把该目录加入平台可见的 PYTHONPATH。不要把 site 文件、凭据或日志提交到 GitHub。先验证导入，再只读检查上局网关。退出码非零时停止。
 
 ```bash
 "${XR_PLATFORM_PYTHON:?Set the platform interpreter path}" -c 'import xrapi, cerebellum_robot.rap_transport'
-python lab.py robotwin --case C03 --planner mplib_RRT --sim-write --continuous \
+"$XR_PLATFORM_PYTHON" check_rap_pair.py --gateway-only
+```
+
+解除阻塞后另行运行。将 NEXT_CASE 设置为核账后的未发初态。
+
+```bash
+python lab.py robotwin --case "${NEXT_CASE:?expected an unsent case}" --planner mplib_RRT --sim-write --continuous \
   --episode-window-s 1200 --platform-python "$XR_PLATFORM_PYTHON"
 ```
 
-- 脚本完成 CPU、关节和抬升检查，启动全新正式局。三路图像和双臂读数与两次诊断一致、RAP 已监听后，才开始平台检查。
+- 指定平台解释器时，启动器在创建运行目录前先核查唯一模拟器和网关，再做 CPU、关节及 XR 抬升检查。三路图像和双臂读数与两次诊断一致、RAP 已监听后，再核对本局平台实时连接。
 - 两次直连夹一次平台实时状态检查。两边均需健康、空闲、无控制错误。只有两侧直连正常且平台明确拒绝连接时，才按原方案有限重查，最多九组。随后再查唯一模拟器与平台 `action_status`，拒绝占用、暂停、持有、停止未知或缺字段。只读检查子进程总等待上限 240 秒。失败就退出本次启动，不请求模型，不重启动平台，不重发动作。
 - 看到 `Verified direct, platform and idle gateway reads.` 和 `Submit once` 后，确认 XR 工作台只连本局，开启新的仿真专用会话。若使用 `xr-autonomous`，仅对该会话授权。按原文单发一次。脚本不替代 Brain、不录制完整录像，保留现场的录像与事件采集。
 - 没有现场平台依赖时，可以省略 `--platform-python` 做本地仿真联调。此时没有平台实时检查，不能据此声称连接问题已修复。独立诊断可在模拟器空闲且已监听时用平台解释器运行 `check_rap_pair.py --strict`。

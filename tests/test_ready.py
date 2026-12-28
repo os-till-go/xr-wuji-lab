@@ -41,6 +41,20 @@ class Platform(unittest.TestCase):
         self.assertEqual(ops, ["status", "action_status"] if result else ["status"])
         return result
 
+    def test_prelaunch_only_reads_slot(self):
+        from check_rap_pair import prelaunch
+        machines = Mock(return_value=[dict(id='wuji-lab-sim', enabled=True, address='127.0.0.1:50055')])
+        state = idle()
+        state['gateway'].update(address='127.0.0.1:50055', reservation_revoked=False)
+        for field, value in [(None, None), ('stop_unconfirmed', True),
+                             ('reservation_revoked', True), ('address', 'another')]:
+            snapshot = dict(state, gateway=state['gateway'].copy())
+            if field:
+                snapshot['gateway'][field] = value
+            mcp = Mock(return_value=reply(**snapshot))
+            self.assertEqual(bool(prelaunch(machines, mcp)), bool(field))
+            mcp.assert_called_once_with('tools/call', dict(name='rap', arguments=dict(op='action_status')))
+
     def test_verified(self):
         self.assertTrue(self.check(idle()))
 
@@ -115,6 +129,20 @@ class Guard(unittest.TestCase):
             self.launch()
         self.assertIn("Submit once", output.getvalue())
         self.assertTrue((self.folder / "platform_verified").exists())
+
+    def test_unconfirmed_gateway_blocks_before_creating_run(self):
+        import sys
+        argv = ['lab.py', 'robotwin', '--case', 'B01', '--sim-write',
+                '--continuous', '--platform-python', sys.executable]
+        with patch.object(lab, 'ROOT', self.folder), patch.object(sys, 'argv', argv), \
+             patch('lab.check_sources'), patch('lab.twin_args', return_value=['not-run']), \
+             patch('lab.prepare_sim') as prepare, \
+             patch('lab.subprocess.run', side_effect=subprocess.CalledProcessError(1, 'read')) as pre:
+            with self.assertRaises(subprocess.CalledProcessError):
+                lab.main()
+            self.assertEqual(pre.call_args.args[0][-1], '--gateway-only')
+            self.assertFalse((self.folder / 'runs').exists())
+            prepare.assert_not_called()
 
     def test_no_prompt_on_failed_check(self):
         with redirect_stdout(StringIO()) as output, self.assertRaises(subprocess.CalledProcessError):

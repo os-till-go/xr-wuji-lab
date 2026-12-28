@@ -74,7 +74,14 @@ async def probe(client, adapter, obs, args, spec, out):
             raise ValueError("replay requires the same case, RGB and measured start")
         replay = read(args.from_run / "0-write-intent.json")
     side = args.arm
-    cmd = command_for(args.mode, side, obs[1], replay)
+    if getattr(args, 'xr_helper', False):
+        from xr_tcp import check_observation, lift_target
+        result["observation"] = await check_observation(client, obs[1])
+        cmd = lift_target(await client.describe(timeout=15), obs[1], side,
+                          before["episode_id"], before["physics_step"])
+        result["builder"] = "xr.move_to"
+    else:
+        cmd = command_for(args.mode, side, obs[1], replay)
     request = pb.WriteInput(request_id=out.name, targets=[cmd])
     save(out, "command", MessageToDict(request))
     replies = [MessageToDict(m) async for m in client.write(iter([request]), timeout=120)]
@@ -105,7 +112,11 @@ def main():
     p.add_argument("--out", type=Path, help="New diagnostic directory")
     p.add_argument("--quiet", action="store_true", help="Do not print the task before preflight")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--xr-helper", action="store_true",
+                   help="Build the isolated lift through XR move_to and check the camera clocks")
     args = p.parse_args()
+    if args.xr_helper and args.mode != "lift":
+        p.error("--xr-helper requires lift")
     if (args.mode == "replay") != bool(args.from_run):
         p.error("--from-run is required for replay only")
     if args.mode != "reset" and not (args.sim_write or args.dry_run):
@@ -127,7 +138,7 @@ def main():
     result = asyncio.run(session(os.environ["ROBOTWIN_ROOT"], os.environ["ROBOTWIN_PYTHON"],
                                  out, spec, execute, device=args.device,
                                  curobo_budget=args.planner == "curobo", kind="probe",
-                                 mode=args.mode, arm=args.arm))
+                                 mode=args.mode, arm=args.arm, xr_helper=args.xr_helper))
     save(out, "diagnosis", result)
     print(json.dumps(result))
     if not result["passed"]:

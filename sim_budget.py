@@ -22,12 +22,46 @@ def patched(source):
                 raise ValueError("requested mplib_RRT unavailable")
         elif requested != "curobo" or actual != "CuroboPlanner":
             raise ValueError("requested planner unavailable")""")
+    # Bind the declarations only to this native getter and planner convention.
+    for part in ('f"get_{arm}_tcp_pose"', 'return [x, y, z, qx, qy, qz, qw]',
+                 'world(pose) * world(self.ee_pose(arm)).inv()', 'frame = time.time_ns(), observation, {}'):
+        if source.count(part) != 1:
+            raise ValueError("review native TCP and snapshot clock")
+    original = 'arms={arm: self.state(arm)["arm"] for arm in arms})'
+    if source.count(original) != 1:
+        raise ValueError("review arm snapshot")
+    source = source.replace(original, '''arms={arm: dict(self.state(arm)["arm"], episode_id=str(self.episode_num),
+                                    simulation_step=self.steps) for arm in arms})''')
     return source.replace(guard, '''        limit = getattr(planner, "plan_step_lim", None)
         if limit is None and type(planner).__name__ == "CuroboPlanner":
             limit = 2500  # local simulation ceiling, 10 seconds at 250 Hz
         if type(limit) is not int or limit <= 0:
             raise ValueError("unknown planner path budget")
         if not 0 < len(path["position"]) <= limit:''')
+
+
+def _stage_tcp(folder):
+    """Expose the pinned native TCP on the existing end_pose wire contract."""
+    adapter = folder / 'adapter.py'
+    code = adapter.read_text(encoding="utf8")
+    anchor = '        self.capabilities = capability_list(self.joint_names)'
+    clock = 'clock_id="robotwin:unix"'
+    if code.count(anchor) != 1 or code.count(clock) != 1:
+        raise ValueError("review adapter TCP declarations")
+    # Runtime aggregate and environment samples use the same host time.time_ns().
+    # Keep the original source timestamps, ordering and skew checks.
+    code = code.replace(clock, 'clock_id="runtime:unix"')
+    code = code.replace(anchor, anchor + '''
+        for cap in self.capabilities:
+            if cap.instance_id not in ARMS:
+                continue
+            if cap.capability == "state":
+                cap.semantics.update(dict(position_unit="m", joint_unit="rad", angle_unit="rad",
+                                          pose_format="xyz_xyzw", tool_reference="grasp_center"))
+            elif cap.capability == "move_eef":
+                cap.semantics.update(dict(tool_reference="grasp_center"))''')
+    compile(code, str(adapter), "exec")
+    adapter.write_text(code, encoding="utf8")
 
 
 def stage(package: Path, source_root: Path):
@@ -37,6 +71,7 @@ def stage(package: Path, source_root: Path):
     compile(code, str(worker), "exec")
     shutil.copytree(package, dest, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     (dest / worker).write_text(code, encoding="utf-8")
+    _stage_tcp((dest / worker).parent)
     return source_root
 
 

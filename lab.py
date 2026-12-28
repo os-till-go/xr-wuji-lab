@@ -123,7 +123,8 @@ def prepare_sim(args, spec, out):
         folder = out / mode
         subprocess.run([sys.executable, str(ROOT / "motion_probe.py"), mode,
                         "--case", spec["case"], "--planner", args.planner, "--device", args.device,
-                        "--out", str(folder), "--sim-write", "--quiet"], check=True, cwd=ROOT)
+                        "--out", str(folder), "--sim-write", "--quiet",
+                        *(["--xr-helper"] if mode == "lift" else [])], check=True, cwd=ROOT)
         result = json.loads((folder / "diagnosis.json").read_text(encoding="utf8"))
         if result.get("passed") is not True:
             raise RuntimeError(f"{mode} diagnostic failed")
@@ -252,6 +253,9 @@ def main():
         command = [str(py), '-I', 'scripts/setup/smoke_dexjoco_x.py',
                    '--task', args.task, '--out', str(out)]
         cwd = HEXA
+    if args.action == 'robotwin' and args.platform_python:
+        subprocess.run([args.platform_python, str(ROOT / "check_rap_pair.py"), "--gateway-only"],
+                       cwd=ROOT, check=True, timeout=60)
     out.mkdir(parents=True)
     print(f'Run directory: {out}', flush=True)
     if args.action == 'robotwin' and (args.continuous or args.curobo_budget or args.planner == 'mplib_RRT'):

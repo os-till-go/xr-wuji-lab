@@ -37,6 +37,25 @@ def validate_machines(machines):
         raise RuntimeError("expected only the local simulation")
 
 
+def prelaunch(machines, mcp):
+    """Read the platform slot without contacting or replacing its RAP endpoint."""
+    from check_gateway import blockers
+    validate_machines(machines())
+    reply = mcp("tools/call", dict(name="rap", arguments=dict(op="action_status")))["result"]
+    if reply.get("isError"):
+        raise RuntimeError("gateway status unavailable")
+    status = json.loads(reply["content"][0]["text"])
+    problems = blockers(status)
+    if not problems:
+        gateway = status["gateway"]
+        if gateway.get("address") != "127.0.0.1:50055":
+            problems.append("gateway.address")
+        if gateway.get("reservation_revoked") is not False:
+            problems.append("gateway.reservation_revoked")
+    validate_machines(machines())
+    return problems
+
+
 def check_pair(local_status, mcp, *, strict=False):
     """Bracket the platform request with direct probes. Never dispatch actions."""
     for label, probe in (("local_before", local_status),
@@ -85,7 +104,11 @@ if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--strict", action="store_true", help="Check runtime health and idle action slot")
+    parser.add_argument("--gateway-only", action="store_true",
+                        help="Read the previous slot before launching any simulator")
     args = parser.parse_args()
+    if args.gateway_only and args.strict:
+        parser.error("use --gateway-only before launch and --strict after listening")
 
     def validate():
         validate_machines(xrapi.machines())
@@ -100,7 +123,12 @@ if __name__ == "__main__":
         print(json.dumps(rows), flush=True)
 
     try:
-        passed = wait_ready(direct, xrapi.init.mcp, validate, record, strict=args.strict)
+        if args.gateway_only:
+            problems = prelaunch(xrapi.machines, xrapi.init.mcp)
+            print(json.dumps(dict(idle=not problems, blockers=problems)), flush=True)
+            passed = not problems
+        else:
+            passed = wait_ready(direct, xrapi.init.mcp, validate, record, strict=args.strict)
     except Exception as exc:
         sys.exit(f"Hold: platform or gateway preflight failed ({type(exc).__name__})")
     sys.exit(int(not passed))
