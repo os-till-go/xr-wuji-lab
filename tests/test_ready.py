@@ -35,10 +35,11 @@ class Platform(unittest.TestCase):
 
     def check(self, gateway, runtime=None):
         mcp = Mock(side_effect=[reply(ok=True, runtime=runtime or self.runtime, status=self.live),
-                                reply(**gateway)])
+                                reply(**gateway),
+                                reply(ok=True, target=dict(machineId=self.runtime, address="127.0.0.1:50055"))])
         result = wait_ready(Mock(), mcp, Mock(), Mock(), Mock(), strict=True)
         ops = [call.args[1]["arguments"]["op"] for call in mcp.call_args_list]
-        self.assertEqual(ops, ["status", "action_status"] if result else ["status"])
+        self.assertEqual(ops, ["status", "action_status", "brain_simulation_target"] if result else ["status"])
         return result
 
     def test_prelaunch_only_reads_slot(self):
@@ -67,6 +68,15 @@ class Platform(unittest.TestCase):
     def test_unknown_stop(self):
         with self.assertRaisesRegex(RuntimeError, "gateway"):
             self.check(dict(idle(), stop_unconfirmed=True))
+
+    def test_missing_or_wrong_brain_binding(self):
+        from check_rap_pair import check_brain_target
+        for target in (None, {}, dict(machineId=self.runtime, address="other"),
+                       dict(machineId="other", address="127.0.0.1:50055")):
+            mcp = Mock(return_value=reply(ok=True, target=target))
+            with self.assertRaisesRegex(RuntimeError, "Brain direct simulation"):
+                check_brain_target(mcp)
+            mcp.assert_called_once_with("tools/call", dict(name="rap", arguments=dict(op="brain_simulation_target")))
 
     def test_no_extra_devices(self):
         sim = dict(id=self.runtime, enabled=True, address="127.0.0.1:50055")

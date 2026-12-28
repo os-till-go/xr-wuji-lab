@@ -30,6 +30,15 @@ def check_gateway(mcp):
         raise RuntimeError("gateway not idle or stop unconfirmed")
 
 
+def check_brain_target(mcp):
+    """Check the exact binding used by XR's Auto-Execute simulation route."""
+    reply = mcp("tools/call", dict(name="rap", arguments=dict(op="brain_simulation_target")))["result"]
+    data = json.loads(reply["content"][0]["text"])
+    if (reply.get("isError") or data.get("ok") is not True
+            or data.get("target") != {"machineId": "wuji-lab-sim", "address": "127.0.0.1:50055"}):
+        raise RuntimeError("Brain direct simulation binding missing or changed")
+
+
 def validate_machines(machines):
     enabled = [m for m in machines if m.get("enabled")]
     if [(m.get("id"), m.get("address")) for m in enabled] != [
@@ -81,6 +90,7 @@ def wait_ready(local_status, mcp, validate, record, sleep=time.sleep, *, strict=
             if strict:
                 validate()
                 check_gateway(mcp)
+                check_brain_target(mcp)
                 validate()
             return True
     return False

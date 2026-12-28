@@ -86,7 +86,7 @@ def motion_errors(folder, stop):
                 if pending is None or row["action"] != pending:
                     return ["unmatched_reply"]
                 pending = None
-            elif event not in {"worker_start", "judgment", "rejected", "progress"} or (
+            elif event not in {"worker_start", "plan", "progress", "feedback", "judgment", "rejected"} or (
                     pending is None or row["action"] != pending):
                 return ["unexpected_motion"]
     return [] if ready and pending is None else ["missing_ready_or_reply"]

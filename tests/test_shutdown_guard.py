@@ -3,7 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from shutdown_guard import ADDRESS, audit, first_stop_allowed, terminal_stop
+from shutdown_guard import ADDRESS, audit, first_stop_allowed, motion_errors, terminal_stop
 from sim_watch import Gate, Trace, request_stop
 from test_ready import idle
 
@@ -35,7 +35,11 @@ class Shutdown(unittest.TestCase):
     def test_turn_end_with_matched_motion(self):
         trace = Trace(self.run, "a")
         trace.emit("dispatch")
-        trace.emit("judgment")
+        trace.emit("worker_start", step=0)
+        trace.emit("plan", step=0)
+        trace.emit("progress", step=100)
+        trace.emit("feedback", step=347, reached=True)
+        trace.emit("judgment", step=347)
         trace.emit("reply")
         request_stop(self.run, "turn_end")
         self.assertEqual(audit(self.job, self.run), [])
@@ -86,6 +90,17 @@ class Shutdown(unittest.TestCase):
         self.assertEqual(audit(self.job, self.run), ["stop_unconfirmed", "gateway_release_missing"])
         self.save("after.json", self.slot)
         self.assertIn("stop_unconfirmed", audit(self.job, self.run))
+
+    def test_plan_and_feedback_must_match_pending_action(self):
+        for event in ("plan", "feedback"):
+            folder = self.job / event
+            folder.mkdir()
+            Trace(folder, None).emit("ready")
+            Trace(folder, "one").emit("dispatch")
+            Trace(folder, "other").emit(event)
+            request_stop(folder, "turn_end")
+            stop = json.loads((folder / "STOP").read_text())
+            self.assertEqual(motion_errors(folder, stop), ["unexpected_motion"])
 
     def test_motion_identity_and_stop_boundary(self):
         Trace(self.run, "one").emit("dispatch")
