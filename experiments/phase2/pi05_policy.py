@@ -112,6 +112,34 @@ def infer(policy, frame, prompt, seed):
                 if policy._pytorch_device.startswith("cuda") else 0)
 
 
+def difference(a, b):
+    change = np.abs(validate_actions(a["actions"]) - validate_actions(b["actions"]))
+    joints = [*range(6), *range(7, 13)]
+    return dict(changed_max=float(change.max()), joint_max_rad=float(change[:, joints].max()),
+                gripper_max=float(change[:, [6, 13]].max()))
+
+
+def compare(policy, folder, out):
+    """Reproduce the two live replies and hold the second observation fixed for B-A-B."""
+    out.mkdir(mode=0o700, parents=True, exist_ok=False)
+    case = json.loads((folder / "frame-0.json").read_text())["case"]
+    first, second = SUBGOALS[case]
+    for index, prompts in enumerate(((first,), (second, first, second))):
+        live = json.loads((folder / f"reply-{index}.json").read_text())
+        if live["prompt"] != prompts[0] or live["seed"] != 42 + index:
+            raise ValueError("unexpected live instruction or seed")
+        for j, text in enumerate(prompts):
+            reply = infer(policy, folder / f"frame-{index}.npz", text, live["seed"])
+            write_json(out / f"prediction-{index}-{j}.json", reply)
+            same = live["token_sha256"] == reply["token_sha256"]
+            delta = difference(live, reply)
+            print(case, index, j, delta, flush=True)
+            if live["images"] != reply["images"] or same != (live["prompt"] == text):
+                raise ValueError("image or token mismatch")
+            if same != (delta["changed_max"] == 0):
+                raise ValueError("no instruction effect or replay drift, check device and thread counts")
+
+
 def replay(policy, folder, out):
     """Both subgoals share the same frame and noise. Repeat the first as a control."""
     import cases
@@ -128,15 +156,8 @@ def replay(policy, folder, out):
         replies.append(result)
     _, a, b, repeat = replies
 
-    def delta(x, y):
-        return np.abs(np.subtract(x["actions"], y["actions"]))
-
-    change = delta(a, b)
-    joints = [*range(6), *range(7, 13)]
-
-    summary = dict(case=spec["case"], device=a["device"], repeat_max=float(delta(a, repeat).max()),
-                   changed_max=float(change.max()), joint_max_rad=float(change[:, joints].max()),
-                   gripper_max=float(change[:, [6, 13]].max()),
+    summary = dict(case=spec["case"], device=a["device"], repeat_max=difference(a, repeat)["changed_max"],
+                   **difference(a, b),
                    tokens_repeated=a["token_sha256"] == repeat["token_sha256"],
                    tokens_changed=a["token_sha256"] != b["token_sha256"],
                    same_images=all(r["images"] == a["images"] for r in replies),
@@ -154,19 +175,21 @@ def main():
     parser.add_argument("--device", choices=["cpu", "cuda:0"], default="cpu")
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--replay", type=Path, nargs="+")
+    source.add_argument("--compare", type=Path, nargs="+", help="replay completed two-chunk probes")
     source.add_argument("--pipe", action="store_true", help="read private diagnostic requests on stdin")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
-    if args.replay and not args.out:
-        parser.error("--replay requires --out")
+    if not args.pipe and not args.out:
+        parser.error("--compare and --replay require --out")
     if args.pipe:
         # Reserve stdout for replies, including when native libraries print progress.
         stream = os.fdopen(os.dup(1), "w")
         os.dup2(2, 1)
     policy = load(args.checkpoint.resolve(), args.device)
-    if args.replay:
-        for folder in args.replay:
-            replay(policy, folder, args.out / folder.name)
+    if not args.pipe:
+        check = compare if args.compare else replay
+        for folder in args.compare or args.replay:
+            check(policy, folder, args.out / folder.name)
     else:
         for line in sys.stdin:
             request = json.loads(line)

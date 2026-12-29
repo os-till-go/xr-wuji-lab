@@ -5,6 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -66,6 +67,38 @@ class Inputs(unittest.TestCase):
             wrong.write_text("{}")
             with self.assertRaisesRegex(ValueError, "digest mismatch"):
                 policy.verify_file(wrong, policy.NORM)
+
+
+class Replay(unittest.TestCase):
+    def test_keep_joint_and_gripper_units_separate(self):
+        a = np.zeros((32, 14))
+        b = a.copy()
+        b[0, 6], b[0, 13], b[31, 12] = 0.2, 0.3, 0.1
+        self.assertEqual(policy.difference(dict(actions=a), dict(actions=b)),
+                         dict(changed_max=0.3, gripper_max=0.3, joint_max_rad=0.1))
+
+    def test_compare_observed_frame_and_fail_on_drift(self):
+        prompts = policy.SUBGOALS["C01"]
+
+        def predict(_, frame, prompt, seed):
+            value = float(prompt == prompts[1])
+            return dict(prompt=prompt, seed=seed, token_sha256=prompt, images={"high": frame.name},
+                        actions=np.full((32, 14), value).tolist())
+
+        with TemporaryDirectory() as tmp, patch.object(policy, "infer", side_effect=predict), patch("builtins.print"):
+            root = Path(tmp)
+            probe.write_json(root / "frame-0.json", dict(case="C01"))
+            for i, prompt in enumerate(prompts):
+                probe.write_json(root / f"reply-{i}.json", predict(None, Path(f"frame-{i}.npz"), prompt, 42 + i))
+            policy.compare(None, root, root / "ok")
+            alternate = json.loads((root / "ok/prediction-1-1.json").read_text())
+            self.assertEqual((alternate["prompt"], alternate["seed"]), (prompts[0], 43))
+            path = root / "reply-1.json"
+            data = json.loads(path.read_text())
+            data["actions"][0][0] += 0.001
+            path.write_text(json.dumps(data))
+            with self.assertRaisesRegex(ValueError, "replay drift"):
+                policy.compare(None, root, root / "drift")
 
 
 class NativeActions(unittest.TestCase):
