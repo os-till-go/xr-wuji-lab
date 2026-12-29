@@ -112,6 +112,35 @@ CUDA_VISIBLE_DEVICES="" PYTHONPATH="${OPENPI_OVERLAY:-}" "$OPENPI_PYTHON" \
 
 实验机私有目录保留 65 份证据，已逐文件复验。evidence.sha256 清单本身的 SHA-256 为 `c7ccf93c46792629c34885d7e5c418f95183662d265bc9001a2dd0e868d1895d`。本仓库只提交代码与汇总。两端 CPU 测试各 121 项。
 
+## 改令与保持原指令的仿真对照
+
+[paired_replay.py](paired_replay.py) 复用上面的原始动作和同帧回放结果，不加载模型。先用 B01 检查从红块改为蓝块，和继续拿红块相比，末端是否更接近蓝块。C01 同理。每次只比较一个初态。此处是待跑的开发诊断，四组计分保持不变。
+
+沿用上面的变量和固定环境。在实验机私有目录选择同一轮的两份证据。按上面的命令生成时可直接使用下列路径。若原始目录名为 `probe1-B01`，将 `PROBE` 改成实际路径，`COMPARE` 指向含 `prediction-1-1.json` 的对应目录。第一条命令仅检查输入，核对两块原始回执、64 行实际派发、同帧预测的种子、动作摘要、设备、图片和 token。
+
+```bash
+set -eu
+umask 077
+PROBE="$OUT/probe-B01"
+COMPARE="$OUT/compare/$(basename "$PROBE")"
+"$ROBOTWIN_PYTHON" -m experiments.phase2.paired_replay \
+    --reference "$B_REF" --probe "$PROBE" --comparison "$COMPARE"
+```
+
+确认仿真卡空闲后运行下列命令。输出目录必须是新路径。C01 换用对应的 PROBE、COMPARE、C_REF 和新输出目录。
+
+```bash
+"$ROBOTWIN_PYTHON" -m experiments.phase2.paired_replay \
+    --reference "$B_REF" --probe "$PROBE" --comparison "$COMPARE" \
+    --sim-write --out "$OUT/pair-B01"
+```
+
+- `switch` 先复现原有两块。复位、第 32 行和末帧都要与原试验一致，核对三路 RGB 摘要、关节目标、实测状态、物体位姿、物理步和裁判。
+- `hold` 再独立复位，执行相同前 32 行，通过同样的分叉点核验后，回放种子 43 下维持首条指令的预测。两支均保留原题和原生裁判，各自最多 64 行，串行执行。
+- 在输出根目录创建 `STOP` 可停止整对实验。当前动作行可能执行完毕。合计 1,200 秒限时在行间检查。中断或复现不一致时不出 `pair.json`，保留已有分支日志供定位。
+
+读 `pair.json` 时先根据场景核对物体编号。对每个物体，`fork`、`switch`、`hold` 记录分叉时和两个末帧的左右 TCP 到物体中心距离、物体高度，单位均为毫米。`switch_minus_hold` 是改令组减去保持组。比如蓝块的 `left_mm` 为负，说明改令后左手末端相对对照更接近蓝块。再看红块距离、两只手、物体高度和画面，排除整体靠近。两个末帧的物理时长可能不同。单次距离差无法证明抓稳、完成分类或 XR 在线换令成功。物体真值只用于离线诊断。
+
 ## 下一步
 
 先把这条原生动作路径接到 XR 的上层指令与反馈接口。保留策略独占下发，核对改令后动作队列失效、在途停止与释放记录。先用相同物体和观测对照“维持原指令”和“更换目标”，观察目标选择。如果只能可靠执行整局指令，按[主方案](README.md)收窄共同接口再计分。RUA-R1 还需要可用的推理资源，Ora 需要共同本体的标定与动作适配。原计划 40 行继续保留 planned。
