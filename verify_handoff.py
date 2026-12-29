@@ -1,0 +1,147 @@
+"""Exercise one XR ownership handoff on a fresh, private loopback simulator.
+
+No external address, platform services, model prompt, arm commands or task queue.
+Use the platform Python with PyYAML and the lab's CPU dependencies.
+"""
+import argparse
+import asyncio
+import json
+import os
+from pathlib import Path
+import sys
+import uuid
+
+import lab
+from sim_budget import monitor, stage
+
+
+def release(port, runtime_id, out):
+    from execution.gateway import Connection, Gateway
+
+    address = f"127.0.0.1:{port}"
+    connection = Connection(address)
+    gateway = Gateway(lambda: [address], connect=lambda _: connection)
+    try:
+        backend = connection.backend
+        desc = backend.negotiate()
+        if desc.runtime_id != runtime_id or not desc.healthy or desc.busy:
+            raise RuntimeError("private diagnostic runtime unavailable")
+        original = backend.stub.Write
+        received = []
+
+        # Observe the original unary_write iterator before Control translates it
+        # to an empty 'stopped' branch. Preserve its cancellation behaviour.
+        class Capture:
+            def __init__(self, requests, **kwargs):
+                self.call = original(requests, **kwargs)
+
+            def __iter__(self):
+                for event in self.call:
+                    received.append(event)
+                    yield event
+
+            def cancel(self):
+                return self.call.cancel()
+
+        backend.stub.Write = Capture
+        gateway.reserve(address, runtime_id)
+        failures = gateway.revoke_owner(runtime_id)
+        slot = gateway.snapshot(address)
+        if failures or any(slot.values()):
+            raise RuntimeError("handoff or idle proof missing")
+        terminal, = received
+        if (terminal.status != "succeeded" or terminal.event_type != "completed"
+                or not terminal.request_id or not terminal.operation_id
+                or [t.capability for t in terminal.targets] != ["stop"]):
+            raise RuntimeError("missing terminal stop event")
+        row = dict(request_id=terminal.request_id, operation_id=terminal.operation_id,
+                   status=terminal.status, outcome=terminal.WhichOneof("outcome"),
+                   stopped=terminal.HasField("stopped") or
+                           (terminal.HasField("result") and terminal.result["stopped"] is True))
+        (out / "client-stop.json").write_text(json.dumps(row))
+        local = json.loads((out / "rap-stop.jsonl").read_text())
+        if (not row["stopped"] or local.get("ownership_handoff") is not True
+                or any(local.get(k) != v for k, v in row.items())):
+            raise RuntimeError("server and client stop evidence differ")
+    finally:
+        # Gateway.close could request another Stop on an uncertain release.
+        connection.close()
+
+
+async def verify(adapter, out):
+    from rap.runtime import Runtime
+    from rap.server import start_server
+
+    runtime_id = "handoff-" + uuid.uuid4().hex
+    runtime = Runtime(adapter.capabilities, adapter, adapter, devices=adapter.devices,
+                      runtime_id=runtime_id, env=adapter.env)
+    server = None
+    try:
+        server, port = await start_server(runtime, bind="127.0.0.1:0")
+        before = adapter.get_env_state(include_score=True)
+        await asyncio.to_thread(release, port, runtime_id, out)
+        after = adapter.get_env_state(include_score=True)
+        if (not (out / "rap_stop_seen").is_file() or json.loads((out / "STOP").read_text())["cause"] != "rap_stop"
+                or before["episode_id"] != after["episode_id"]
+                or any(state[k] != 0 for state in (before, after) for k in ("physics_step", "steps"))
+                or any(json.loads(line)["event"] != "ready" for line in (out / "motion.jsonl").read_text().splitlines())):
+            raise RuntimeError("unexpected motion or missing stop marker")
+    finally:
+        if server:
+            await server.stop(0)
+        await runtime.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--sim-write", action="store_true", help="Use an isolated B01 simulator for Stop only")
+    parser.add_argument("--reference", type=Path, help="Passed B01 XR lift probe directory")
+    args = parser.parse_args()
+    if args.sim_write != bool(args.reference):
+        parser.error("real simulation requires both --reference and --sim-write")
+    lab.check_sources()
+    out = args.out.resolve()
+    out.mkdir(mode=0o700, parents=True, exist_ok=False)
+    root = stage(lab.RAP / "rap", out / "runtime")
+    monitor(root, 30)
+    core = lab.XR / "xr-cerebellum/cerebellum"
+    sys.path[:0] = [str(root), str(core / "platform"), str(core / "robot/src")]
+    os.environ["CEREBELLUM_DATA_ROOT"] = str(out / "platform")
+    from rap.adapters.robotwin.adapter import RobotwinAdapter
+    if Path(sys.modules[RobotwinAdapter.__module__].__file__).resolve().parents[3] != root:
+        raise RuntimeError("expected the private monitored adapter")
+    spec = lab.select("B01")
+    if args.sim_write:
+        diagnosis = json.loads((args.reference / "diagnosis.json").read_text())
+        intent = json.loads((args.reference / "intent.json").read_text())
+        if (diagnosis.get("passed") is not True or diagnosis.get("builder") != "xr.move_to"
+                or diagnosis.get("mode") != "lift" or any(intent.get(k) != v for k, v in spec.items())):
+            raise ValueError("expected a matching B01 lift diagnostic")
+        reset = json.loads((args.reference / "reset.json").read_text())
+        os.environ["ROBOTWIN_PLANNER"] = "mplib_RRT"
+    else:
+        import base64
+        sys.path.insert(0, str(lab.ROOT / "tests"))
+        from test_sorting import Worker
+        from sim_episode import rgb_digest
+        worker = Worker(spec)
+        digest = rgb_digest(base64.b64decode(worker.png))
+        reset = dict(arms=worker.arms, reset_camera_rgb_sha256=dict.fromkeys(
+            ("head", "left_wrist", "right_wrist"), digest))
+    reference = dict(**spec, arms=reset["arms"], reset_camera_rgb_sha256=reset["reset_camera_rgb_sha256"])
+    (out / "reference.json").write_text(json.dumps(reference))
+    if args.sim_write:
+        adapter = RobotwinAdapter.launch(root=os.environ["ROBOTWIN_ROOT"], python=os.environ["ROBOTWIN_PYTHON"],
+                                         task=spec["task"], config=spec["config"], seed=spec["seed"], log_dir=out)
+    else:
+        adapter = RobotwinAdapter(worker)
+    asyncio.run(verify(adapter, out))
+    summary = dict(diagnostic_only=True, worker="robotwin" if args.sim_write else "fixture",
+                   handoff_stops=1, matched_receipt=True, gateway_released=True, physics_steps=0)
+    (out / "summary.json").write_text(json.dumps(summary))
+    print(json.dumps(summary))
+
+
+if __name__ == "__main__":
+    main()
