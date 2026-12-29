@@ -5,6 +5,7 @@ Use the platform Python with PyYAML and the lab's CPU dependencies.
 """
 import argparse
 import asyncio
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -15,17 +16,36 @@ import lab
 from sim_budget import monitor, stage
 
 
-def release(port, runtime_id, out):
+@contextmanager
+def gateway_session(address, runtime_id, out, *, routed=False):
+    """Own one private reservation. Observe Stop only during explicit release."""
     from execution.gateway import Connection, Gateway
 
-    address = f"127.0.0.1:{port}"
     connection = Connection(address)
     gateway = Gateway(lambda: [address], connect=lambda _: connection)
+    ipc = None
     try:
         backend = connection.backend
         desc = backend.negotiate()
         if desc.runtime_id != runtime_id or not desc.healthy or desc.busy:
             raise RuntimeError("private diagnostic runtime unavailable")
+        if routed:
+            from execution.ipc import Server
+            ipc = Server(gateway)
+            # Explicit endpoints avoid changing the process-wide controller.
+            for server in ipc.servers:
+                server.start()
+            worker = ipc.worker_environment([address])
+            owner = worker["CEREBELLUM_COMMAND_OWNER"]
+            ipc.reserve_worker(owner)
+            action, control, env = ipc.endpoints
+            yield dict(owner=owner, token=worker["CEREBELLUM_COMMAND_TOKEN"],
+                       command_endpoint=action, control_endpoint=control, env_endpoint=env)
+        else:
+            owner = runtime_id
+            gateway.reserve(address, owner)
+            yield None
+
         original = backend.stub.Write
         received = []
 
@@ -44,8 +64,7 @@ def release(port, runtime_id, out):
                 return self.call.cancel()
 
         backend.stub.Write = Capture
-        gateway.reserve(address, runtime_id)
-        failures = gateway.revoke_owner(runtime_id)
+        failures = ipc.revoke_worker(owner) if ipc else gateway.revoke_owner(owner)
         slot = gateway.snapshot(address)
         if failures or any(slot.values()):
             raise RuntimeError("handoff or idle proof missing")
@@ -65,7 +84,17 @@ def release(port, runtime_id, out):
             raise RuntimeError("server and client stop evidence differ")
     finally:
         # Gateway.close could request another Stop on an uncertain release.
+        if ipc:
+            for server in ipc.servers:
+                server.stop(0).wait(3)
+            for pool in ipc.pools:
+                pool.shutdown(wait=False, cancel_futures=True)
         connection.close()
+
+
+def release(port, runtime_id, out):
+    with gateway_session(f"127.0.0.1:{port}", runtime_id, out):
+        pass
 
 
 async def verify(adapter, out):
@@ -92,6 +121,48 @@ async def verify(adapter, out):
         await runtime.close()
 
 
+def prepare_adapter(out, reference_dir):
+    """Set up one monitored simulator or a CPU-only test worker for diagnostics."""
+    lab.check_sources()
+    out.mkdir(mode=0o700, parents=True, exist_ok=False)
+    root = stage(lab.RAP / "rap", out / "runtime")
+    monitor(root, 30)
+    core = lab.XR / "xr-cerebellum/cerebellum"
+    sys.path[:0] = [str(root), str(core / "platform"), str(core / "robot/src"), str(core / "robot_mcp/src")]
+    os.environ["CEREBELLUM_DATA_ROOT"] = str(out / "platform")
+    from rap.adapters.robotwin.adapter import RobotwinAdapter
+    if Path(sys.modules[RobotwinAdapter.__module__].__file__).resolve().parents[3] != root:
+        raise RuntimeError("expected the private monitored adapter")
+    spec = lab.select("B01")
+    if reference_dir is not None:
+        diagnosis = json.loads((reference_dir / "diagnosis.json").read_text())
+        intent = json.loads((reference_dir / "intent.json").read_text())
+        if (diagnosis.get("passed") is not True or diagnosis.get("builder") != "xr.move_to"
+                or diagnosis.get("mode") != "lift" or any(intent.get(k) != v for k, v in spec.items())):
+            raise ValueError("expected a matching B01 lift diagnostic")
+        reset = json.loads((reference_dir / "reset.json").read_text())
+        os.environ["ROBOTWIN_PLANNER"] = "mplib_RRT"
+    else:
+        import base64
+        sys.path.insert(0, str(lab.ROOT / "tests"))
+        from test_sorting import Worker
+        from sim_episode import rgb_digest
+        worker = Worker(spec)
+        for arm in worker.arms.values():
+            arm.update(episode_id=worker.state["episode_id"], simulation_step=worker.state["physics_step"])
+        digest = rgb_digest(base64.b64decode(worker.png))
+        reset = dict(arms=worker.arms, reset_camera_rgb_sha256=dict.fromkeys(
+            ("head", "left_wrist", "right_wrist"), digest))
+    reference = dict(**spec, arms=reset["arms"], reset_camera_rgb_sha256=reset["reset_camera_rgb_sha256"])
+    (out / "reference.json").write_text(json.dumps(reference))
+    if reference_dir is not None:
+        adapter = RobotwinAdapter.launch(root=os.environ["ROBOTWIN_ROOT"], python=os.environ["ROBOTWIN_PYTHON"],
+                                         task=spec["task"], config=spec["config"], seed=spec["seed"], log_dir=out)
+    else:
+        adapter = RobotwinAdapter(worker)
+    return adapter
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", required=True, type=Path)
@@ -100,42 +171,8 @@ def main():
     args = parser.parse_args()
     if args.sim_write != bool(args.reference):
         parser.error("real simulation requires both --reference and --sim-write")
-    lab.check_sources()
     out = args.out.resolve()
-    out.mkdir(mode=0o700, parents=True, exist_ok=False)
-    root = stage(lab.RAP / "rap", out / "runtime")
-    monitor(root, 30)
-    core = lab.XR / "xr-cerebellum/cerebellum"
-    sys.path[:0] = [str(root), str(core / "platform"), str(core / "robot/src")]
-    os.environ["CEREBELLUM_DATA_ROOT"] = str(out / "platform")
-    from rap.adapters.robotwin.adapter import RobotwinAdapter
-    if Path(sys.modules[RobotwinAdapter.__module__].__file__).resolve().parents[3] != root:
-        raise RuntimeError("expected the private monitored adapter")
-    spec = lab.select("B01")
-    if args.sim_write:
-        diagnosis = json.loads((args.reference / "diagnosis.json").read_text())
-        intent = json.loads((args.reference / "intent.json").read_text())
-        if (diagnosis.get("passed") is not True or diagnosis.get("builder") != "xr.move_to"
-                or diagnosis.get("mode") != "lift" or any(intent.get(k) != v for k, v in spec.items())):
-            raise ValueError("expected a matching B01 lift diagnostic")
-        reset = json.loads((args.reference / "reset.json").read_text())
-        os.environ["ROBOTWIN_PLANNER"] = "mplib_RRT"
-    else:
-        import base64
-        sys.path.insert(0, str(lab.ROOT / "tests"))
-        from test_sorting import Worker
-        from sim_episode import rgb_digest
-        worker = Worker(spec)
-        digest = rgb_digest(base64.b64decode(worker.png))
-        reset = dict(arms=worker.arms, reset_camera_rgb_sha256=dict.fromkeys(
-            ("head", "left_wrist", "right_wrist"), digest))
-    reference = dict(**spec, arms=reset["arms"], reset_camera_rgb_sha256=reset["reset_camera_rgb_sha256"])
-    (out / "reference.json").write_text(json.dumps(reference))
-    if args.sim_write:
-        adapter = RobotwinAdapter.launch(root=os.environ["ROBOTWIN_ROOT"], python=os.environ["ROBOTWIN_PYTHON"],
-                                         task=spec["task"], config=spec["config"], seed=spec["seed"], log_dir=out)
-    else:
-        adapter = RobotwinAdapter(worker)
+    adapter = prepare_adapter(out, args.reference)
     asyncio.run(verify(adapter, out))
     summary = dict(diagnostic_only=True, worker="robotwin" if args.sim_write else "fixture",
                    handoff_stops=1, matched_receipt=True, gateway_released=True, physics_steps=0)

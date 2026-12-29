@@ -64,6 +64,52 @@ class Trace:
             self.emit("progress", step=step, available_kib=memory())
 
 
+def terminal_recording(env, trace, result, before, state):
+    """Capture the three final views on the worker thread before another command."""
+    import base64
+    import hashlib
+    from io import BytesIO
+    import uuid
+    from PIL import Image
+
+    step = env.steps
+    episode = state["episode_id"]
+    if (not trace.action or step <= before or state["physics_step"] != step
+            or result["executed_steps"] != step - before or result["episode_id"] != episode):
+        raise ValueError("action boundary mismatch")
+    cameras = {"head_camera": "camera.front", "left_camera": "camera.left_wrist",
+               "right_camera": "camera.right_wrist"}
+    snap = env.snapshot(["left", "right"], {key: ["rgb"] for key in cameras})
+    if (env.steps != step or set(snap["cameras"]) != set(cameras)
+            or type(snap["timestamp_unix_ns"]) is not int or snap["timestamp_unix_ns"] <= 0
+            or any(snap["arms"][side]["episode_id"] != episode or
+                   snap["arms"][side]["simulation_step"] != step for side in ("left", "right"))):
+        raise ValueError("unmatched terminal observation")
+    recording_id = uuid.uuid4().hex
+    folder = trace.path.parent / "terminal-frames" / recording_id
+    decoded = {}
+    for native, camera in cameras.items():
+        data = base64.b64decode(snap["cameras"][native]["rgb"], validate=True)
+        if len(data) > 2_000_000:
+            raise ValueError("oversize terminal image")
+        with Image.open(BytesIO(data), formats=["PNG"]) as image:
+            image.load()
+        decoded[camera] = data
+    check_window(trace.path.parent, trace.deadline_ns)
+    folder.mkdir(parents=True)
+    frames = []
+    for camera, data in decoded.items():
+        path = folder / (camera + ".png")
+        with path.open("xb") as stream:
+            stream.write(data)
+        frames.append(dict(camera=camera, path=str(path), sha256=hashlib.sha256(data).hexdigest(),
+                           sample_phase="post_action", physics_step=step,
+                           timestamp_unix_ns=str(snap["timestamp_unix_ns"])))
+    return dict(status="saved", recording_id=recording_id, action_id=trace.action,
+                episode_id=episode, physics_step=step, keyframes=frames,
+                files=[dict(camera=f["camera"], path=f["path"]) for f in frames])
+
+
 def run_worker(env, params):
     """Persist the native verdict inside the worker before sending its reply."""
     trace = Trace(Path(__file__).resolve().parents[4], params["lab_action"], params.get("lab_deadline_ns"))
@@ -84,6 +130,14 @@ def run_worker(env, params):
     trace.emit("judgment", step=env.steps, episode=state["episode_id"],
                done=state["done"], success=state["success"], completion=result["completion"],
                available_kib=memory())
+    # A missing image cannot turn a completed action into a retryable error.
+    if "recording" not in result:
+        try:
+            check_window(trace.path.parent, trace.deadline_ns)
+            result["recording"] = terminal_recording(env, trace, result, before, state)
+        except Exception as exc:
+            result["recording"] = dict(status="unavailable", action_id=trace.action,
+                                       keyframe_error=f"terminal observation failed ({type(exc).__name__})")
     return result
 
 

@@ -112,6 +112,18 @@ def stage(package: Path, source_root: Path):
     shutil.copytree(package, dest, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     (dest / worker).write_text(code, encoding="utf-8")
     _stage_tcp((dest / worker).parent)
+    # XR's default observation also polls environment.recording_frame without
+    # options. A status reply uses this runtime's time.time_ns(), not a capture.
+    training = dest / "training_source.py"
+    code = training.read_text(encoding="utf8")
+    clock = 'clock_id="simulator:unix"'
+    for anchor in (clock, 'stamp = int(value.get("frame", {}).get("timestamp_unix_ns") or time.time_ns())',
+                   'timestamp_source="capture" if "frame" in value else "computed"'):
+        if code.count(anchor) != 1:
+            raise ValueError("review simulation recording clocks")
+    code = code.replace(clock, 'clock_id="simulator:unix" if "frame" in value else "runtime:unix"')
+    compile(code, str(training), "exec")
+    training.write_text(code, encoding="utf8")
     return source_root
 
 

@@ -4,7 +4,7 @@
 
 **从 [分类抓取实验单](docs/SORTING.md) 开始。** 默认 B01，RoboTwin 的 `blocks_ranking_rgb / demo_randomized / 100000`。先验证初态、关节和末端动作，再用 XR Brain 跑完整任务。
 
-**[当前实验状态](docs/NEXT_RUN.md)**　C03、C04、C05、B02 本轮均已受理。B02 中止后缺少平台交接 Stop 终态回执，正式队列保持 HOLD，禁止重发或清除 STOP。[原实验机复核](docs/reports/xr-b02-site-20261229.md)已核对 B02 原始轨迹和视觉回执，B01 独立抬升与网关交接验证通过。
+**[当前实验状态](docs/NEXT_RUN.md)**　C03、C04、C05、B02 本轮均已受理。B02 中止后缺少平台交接 Stop 终态回执，正式队列保持 HOLD，禁止重发或清除 STOP。[原实验机复核](docs/reports/xr-b02-site-20261229.md)已核对 B02 原始轨迹和视觉回执，[B01 隔离实验](docs/reports/xr-default-observation-20261229.md)已验证默认 10 项观测、三路动作末帧和动作后的网关交接。
 
 **[仿真连续运行与中断排查](docs/SORTING.md#连续运行一局)**　已配置的仿真机可用 `python lab.py robotwin --case B01 --sim-write --continuous` 一次完成关节、抬升检查并启动新局。当前会话授权与指令提交在 XR Brain 中完成。只读进度见 `sim_watch.py`。
 
