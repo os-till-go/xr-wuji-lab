@@ -153,6 +153,18 @@ def monitor(source_root, window, *, episode_s=1200, require_platform=False):
             gate.stop()
 """ + anchor),
     ])
+    # Keep the actual RAP outcome before the platform reduces it to an empty
+    # ControlResponse.stopped. This is local evidence only, not gateway release.
+    anchor = "                self.release(status.operation_id)\n        task = asyncio.create_task(perform())"
+    edit("../../io.py", [
+        (anchor, '''                self.release(status.operation_id)
+                if len(first.targets) == 1 and first.targets[0].capability == "stop":
+                    gate = getattr(self.runtime.motion, "lab_gate", None)
+                    if gate is not None:
+                        reason = dictionary(first.targets[0].values).get("reason")
+                        gate.record_stop(status, reason)
+        task = asyncio.create_task(perform())'''),
+    ])
     # Do not probe during reset: the RAP listener is not bound yet.
     anchor = "        if debug_console:\n            for device in runtime.io.devices:"
     edit("../../server.py", [

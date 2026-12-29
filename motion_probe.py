@@ -7,11 +7,8 @@ import os
 from pathlib import Path
 import time
 
-from google.protobuf.json_format import MessageToDict
 from cases import select, verify_start
-from lab import ROOT, twin_args
-from sim_episode import observe, pb, save, session, struct, target
-from rap.adapters.pose import errors
+from lab import HEXA, ROOT, check_pin, twin_args
 
 
 def read(path):
@@ -28,6 +25,7 @@ def check_reference(spec, reset, reference):
 
 
 def command_for(mode, side, arms, replay=None):
+    from sim_episode import pb, struct, target
     if mode == "joint":
         q = list(arms[side]["joints_pos"])
         if not q or not all(map(math.isfinite, q)):
@@ -43,6 +41,8 @@ def command_for(mode, side, arms, replay=None):
 
 
 def measure(cmd, before, after):
+    from google.protobuf.json_format import MessageToDict
+    from rap.adapters.pose import errors
     goal = MessageToDict(cmd.values)
     if cmd.capability == "move_joints":
         observed = after["joints_pos"]
@@ -58,6 +58,20 @@ def measure(cmd, before, after):
 
 
 async def probe(client, adapter, obs, args, spec, out):
+    from google.protobuf.json_format import MessageToDict
+    from sim_episode import observe, pb, save
+
+    async def record_observation(phase, arms):
+        from xr_tcp import check_observation
+        try:
+            report = await check_observation(client, arms)
+        except Exception as exc:
+            save(out, "observation-" + phase, dict(passed=False, error=type(exc).__name__,
+                                                  detail=str(exc) if isinstance(exc, ValueError) else ""))
+            raise
+        save(out, "observation-" + phase, dict(passed=True, **report))
+        return report
+
     before = adapter.get_env_state(include_score=True)
     verify_start(spec, before)
     reset = read(out / "reset.json")
@@ -75,8 +89,8 @@ async def probe(client, adapter, obs, args, spec, out):
         replay = read(args.from_run / "0-write-intent.json")
     side = args.arm
     if getattr(args, 'xr_helper', False):
-        from xr_tcp import check_observation, lift_target
-        result["observation"] = await check_observation(client, obs[1])
+        from xr_tcp import lift_target
+        result["observation"] = await record_observation("before", obs[1])
         cmd = lift_target(await client.describe(timeout=15), obs[1], side,
                           before["episode_id"], before["physics_step"])
         result["builder"] = "xr.move_to"
@@ -92,6 +106,8 @@ async def probe(client, adapter, obs, args, spec, out):
         raise RuntimeError("episode changed")
     _, arms = await observe(client)
     save(out, "measured", arms)
+    if getattr(args, 'xr_helper', False):
+        result["observation_after"] = await record_observation("after", arms)
     metrics = measure(cmd, obs[1][side], arms[side])
     status = replies[-1].get("status") if replies else None
     steps = after["physics_step"] - before["physics_step"]
@@ -121,11 +137,13 @@ def main():
         p.error("--from-run is required for replay only")
     if args.mode != "reset" and not (args.sim_write or args.dry_run):
         p.error("use --sim-write for a single isolated simulator action")
+    check_pin(HEXA)
     spec = select(args.case)
     if not args.quiet:
         print(json.dumps(dict(**spec, mode=args.mode, planner=args.planner)), flush=True)
     if args.dry_run:
         return
+    from sim_episode import save, session
     out = args.out.resolve() if args.out else ROOT / "runs" / f"probe-{args.case}-{args.mode}-{args.planner}-{time.time_ns()}"
     vars(args).update(spec)
     twin_args(args, out)  # Check worker interpreter and native task files.

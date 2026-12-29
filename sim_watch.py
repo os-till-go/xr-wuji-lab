@@ -1,7 +1,9 @@
 """Local, single-episode RAP diagnostics. Also copied into the private worker."""
 import argparse
 import json
+import os
 from pathlib import Path
+import sys
 import time
 
 
@@ -140,6 +142,24 @@ class Gate:
             (self.folder / "rap_stop_seen").touch(exist_ok=False)
         except FileExistsError:
             pass
+
+    def record_stop(self, status, reason):
+        """Record the server result without claiming client delivery or idle."""
+        outcome = status.WhichOneof("outcome")
+        stopped = outcome == "stopped" or (outcome == "result" and
+                                           "stopped" in status.result and status.result["stopped"] is True)
+        row = dict(mono_ns=time.monotonic_ns(), unix_ns=time.time_ns(),
+                   request_id=status.request_id, operation_id=status.operation_id,
+                   ownership_handoff=reason == "platform ownership handoff",
+                   status=status.status, outcome=outcome, stopped=stopped)
+        try:
+            with (self.folder / "rap-stop.jsonl").open("a", encoding="utf8") as stream:
+                stream.write(json.dumps(row) + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+        except OSError as exc:
+            # A logging fault must never change a completed Stop into a retry.
+            print(f"RAP Stop evidence unavailable: {exc}", file=sys.stderr, flush=True)
 
     def execute(self, worker, targets, context):
         check_window(self.folder, self.deadline_ns)

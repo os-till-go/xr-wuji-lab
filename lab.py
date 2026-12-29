@@ -21,15 +21,20 @@ PINS = {
 sys.path[:0] = [str(RAP), str(HEXA)]
 
 
+def check_pin(source):
+    revision = PINS[source]
+    if not (source / '.git').exists():
+        raise SystemExit(f'Missing {source.name}. Run git submodule update --init --depth 1')
+    head = subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
+    if head != revision:
+        raise SystemExit(f'{source.name}: expected {revision}, found {head}')
+
+
 def check_sources():
     if sys.version_info < (3, 11):
         raise SystemExit('Use Python 3.11+')
-    for source, revision in PINS.items():
-        if not (source / '.git').exists():
-            raise SystemExit(f'Missing {source.name}. Run git submodule update --init --depth 1')
-        head = subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
-        if head != revision:
-            raise SystemExit(f'{source.name}: expected {revision}, found {head}')
+    for source in PINS:
+        check_pin(source)
     for target in [RAP / 'rap/server.py', HEXA / 'hexashell/assets/fr3.urdf',
                    XR / 'xr-brain/README.md', XR / 'xr-cerebellum/README.md']:
         if not target.is_file():
@@ -202,13 +207,14 @@ def main():
     dex.add_argument('--task', choices=['hammer_nail', 'bimanual_photograph',
                                       'bimanual_microwave_cook'], default='hammer_nail')
     args = parser.parse_args()
+    if args.action == 'cases':
+        check_pin(HEXA)
+        print(json.dumps(cases(), indent=2, ensure_ascii=False))
+        return
     check_sources()
     if args.action == 'check':
         report = {'mode': 'mock+offline', **asyncio.run(mock_probe()), **pose_probe()}
         print(json.dumps(report, indent=2))
-        return
-    if args.action == 'cases':
-        print(json.dumps(cases(), indent=2, ensure_ascii=False))
         return
     if args.action == 'robotwin':
         try:

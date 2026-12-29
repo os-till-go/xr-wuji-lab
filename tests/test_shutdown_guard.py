@@ -51,6 +51,44 @@ class Shutdown(unittest.TestCase):
         self.assertFalse(first_stop_allowed(self.run, self.slot))
         self.assertIn("stop_unconfirmed", audit(self.job, self.run))
 
+    def test_idle_handoff_after_b02_arrival_is_still_unconfirmed(self):
+        trace = Trace(self.run, "one")
+        trace.emit("dispatch", request_id="move", window_s=30)
+        trace.emit("worker_start", step=0)
+        trace.emit("feedback", step=974, reached=True)
+        trace.emit("judgment", step=974, done=False, success=False, completion="target_reached")
+        trace.emit("reply")
+        Gate(self.run, 30).stop()
+        self.save("stop.suppressed.json", {"reason": "inbound"})
+        self.save("cancel.intent", 1)
+        self.save("cancel.receipt", {"accepted": True})
+        self.assertFalse(first_stop_allowed(self.run, self.slot))
+        before = {p: p.read_bytes() for p in self.job.rglob("*") if p.is_file()}
+        self.assertEqual(audit(self.job, self.run), ["stop_unconfirmed", "stop_uncertain"])
+        self.assertEqual(before, {p: p.read_bytes() for p in self.job.rglob("*") if p.is_file()})
+
+    def test_late_motion_record_despite_matched_reply_and_terminal_stop(self):
+        trace = Trace(self.run, "one")
+        trace.emit("dispatch")
+        request_stop(self.run, "episode_timeout")
+        trace.emit("judgment", step=974, success=True)
+        trace.emit("reply")
+        self.save("stop.intent", 1)
+        self.save("stop.receipt", self.receipt)
+        self.save("after.json", dict(self.slot, stop_epoch=4))
+        self.assertEqual(audit(self.job, self.run), ["motion_at_or_after_stop"])
+
+    def test_invalid_motion_clock(self):
+        trace = Trace(self.run, "one")
+        trace.emit("dispatch")
+        trace.emit("reply")
+        request_stop(self.run, "turn_end")
+        rows = [json.loads(line) for line in (self.run / "motion.jsonl").read_text().splitlines()]
+        for stamp in (None, True, -1, rows[1]["mono_ns"] - 1, float("nan")):
+            rows[2]["mono_ns"] = stamp
+            (self.run / "motion.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+            self.assertIn("invalid_motion_clock", audit(self.job, self.run))
+
     def test_inbound_after_local_stop(self):
         request_stop(self.run, "episode_timeout")
         self.assertTrue(first_stop_allowed(self.run, self.slot))

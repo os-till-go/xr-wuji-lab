@@ -12,7 +12,6 @@ from unittest.mock import Mock, patch
 
 import lab
 from check_rap_pair import validate_machines, wait_ready
-from rap.model import ActionContext
 from sim_watch import Gate, Trace, check_window, request_stop
 
 
@@ -95,6 +94,7 @@ class Guard(unittest.TestCase):
         self.worker.call.return_value = {"completion": "commands_sent"}
 
     def test_admit_only_after_live_checks(self):
+        from rap.model import ActionContext
         gate = Gate(self.folder, 30, require_platform=True)
         with self.assertRaisesRegex(RuntimeError, "preflight"):
             gate.execute(self.worker, [], ActionContext("first"))
@@ -104,6 +104,7 @@ class Guard(unittest.TestCase):
         self.worker.call.assert_called_once()
 
     def test_stop_is_irreversible_for_this_run(self):
+        from rap.model import ActionContext
         gate = Gate(self.folder, 30)
         gate.stop()
         request_stop(self.folder, "later")

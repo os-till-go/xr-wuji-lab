@@ -102,6 +102,49 @@ class TestContinuity(unittest.TestCase):
         subprocess.run([sys.executable, "-c", SETUP + STOP],
                        cwd=self.folder, env=env, check=True, timeout=45)
 
+    def test_failed_stop_is_recorded_without_confirmation(self):
+        root = stage(lab.RAP / "rap", self.folder / "runtime")
+        monitor(root, 30)
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(
+            map(str, (root, lab.ROOT, lab.ROOT / "tests"))))
+        subprocess.run([sys.executable, "-c", SETUP + FAILED_STOP],
+                       cwd=self.folder, env=env, check=True, timeout=45)
+
+
+FAILED_STOP = """
+import asyncio
+from rap.runtime import Runtime
+from rap.protocol import rap_pb2 as pb
+
+async def check():
+    runtime = Runtime(adapter.capabilities, adapter, adapter, devices=adapter.devices,
+                      runtime_id="wuji-lab-sim", env=adapter.env)
+    from rap.io import CapabilityIO
+    from rap.model import struct
+    runtime.io = CapabilityIO(runtime)
+    target = next(cap for cap in runtime.io.capabilities.values() if cap.capability == "stop")
+    request = pb.WriteInput(request_id="stop-failed", targets=[
+        pb.WriteTarget(instance_id=target.instance_id, capability="stop",
+                       values=struct({"reason": "platform ownership handoff"}))])
+    original = worker.call
+    worker.call = Mock(side_effect=EOFError("lost worker reply"))
+    try:
+        try:
+            async for _ in runtime.io.dispatch(request, None):
+                raise AssertionError("unexpected successful stop")
+        except Exception as exc:
+            assert "lost worker reply" in str(exc), exc
+        receipt = json.loads(Path("rap-stop.jsonl").read_text())
+        assert receipt["request_id"] == request.request_id
+        assert receipt["status"] == "failed" and receipt["stopped"] is False
+        assert Path("rap_stop_seen").exists() and Path("STOP").exists()
+        worker.call.assert_called_once_with("stop")
+    finally:
+        worker.call = original
+        await runtime.close()
+asyncio.run(check())
+"""
+
 
 STOP = """
 import asyncio
@@ -120,10 +163,16 @@ async def check():
             key = next(c for c in desc.capabilities if c.capability == "stop")
             from rap.model import struct
             stop = pb.WriteTarget(instance_id=key.instance_id, capability=key.capability,
-                                  values=struct({"reason": "episode timeout"}))
+                                  values=struct({"reason": "platform ownership handoff"}))
             request = pb.WriteInput(request_id="stop-local", targets=[stop])
             replies = [m async for m in client.write(iter([request]), timeout=5)]
             assert replies[-1].status == "succeeded", replies
+            receipt = json.loads(Path("rap-stop.jsonl").read_text())
+            assert receipt["ownership_handoff"] and receipt["stopped"] is True
+            assert receipt["request_id"] == request.request_id
+            assert receipt["operation_id"] == replies[-1].operation_id
+            assert receipt["status"] == replies[-1].status
+            assert receipt["outcome"] == replies[-1].WhichOneof("outcome")
             assert status(Path.cwd())["stop_cause"] == "rap_stop"
             from sim_episode import target
             arm = target(dict(operation="grip", arm="left", opening=0.5), worker.arms)

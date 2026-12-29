@@ -4,7 +4,7 @@
 
 **从 [分类抓取实验单](docs/SORTING.md) 开始。** 默认 B01，RoboTwin 的 `blocks_ranking_rgb / demo_randomized / 100000`。先验证初态、关节和末端动作，再用 XR Brain 跑完整任务。
 
-**[下一轮实验机操作单](docs/NEXT_RUN.md)**　先测 C03、C04、C05，再回归 B02。连续模式新增 1200 秒整局写入时限。传入 `--platform-python` 可在首写前核对真实平台状态与网关。沿用站点旧 runtime 的队列需要切换启动入口。
+**[当前实验状态](docs/NEXT_RUN.md)**　C03、C04、C05、B02 本轮均已受理。B02 中止后缺少平台交接 Stop 终态回执，正式队列保持 HOLD，禁止重发或清除 STOP。[12 月 29 日离线复核](docs/reports/xr-b02-offline-20261229.md)记录了停止审计、时钟、图像回执与动作参数对照。
 
 **[仿真连续运行与中断排查](docs/SORTING.md#连续运行一局)**　已配置的仿真机可用 `python lab.py robotwin --case B01 --sim-write --continuous` 一次完成关节、抬升检查并启动新局。当前会话授权与指令提交在 XR Brain 中完成。只读进度见 `sim_watch.py`。
 

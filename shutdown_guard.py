@@ -66,19 +66,27 @@ def motion_errors(folder, stop):
     pending = None
     seen = set()
     ready = False
+    previous_ns = 0
     with (folder / "motion.jsonl").open(encoding="utf8") as stream:
         for line in stream:
             if not line.endswith("\n"):
                 return ["partial_motion"]
             row = json.loads(line)
             event = row["event"]
+            stamp = row.get("mono_ns")
+            if type(stamp) is not int or stamp < previous_ns:
+                return ["invalid_motion_clock"]
+            previous_ns = stamp
+            # A paired reply alone cannot place the final worker events before STOP.
+            if stamp >= stop["mono_ns"] and event not in {"dispatch", "locked", "interrupted"}:
+                return ["motion_at_or_after_stop"]
             if event == "ready" and not ready:
                 ready = True
             elif not ready or event in {"ready", "locked", "interrupted"}:
                 return ["uncertain_motion"]
             elif event == "dispatch":
                 action = row["action"]
-                if not action or pending is not None or action in seen or row["mono_ns"] >= stop["mono_ns"]:
+                if not action or pending is not None or action in seen or stamp >= stop["mono_ns"]:
                     return ["invalid_dispatch"]
                 pending = action
                 seen.add(action)
@@ -124,11 +132,12 @@ def audit(job, folder):
             epoch = -1
         if (sent or received or (job / "cancel.intent").exists()
                 or (folder / "rap_stop_seen").exists() or stop["cause"] != "turn_end"):
-            if not (sent and received and terminal_stop(_read(job / "stop.receipt"))):
+            receipt = _read(job / "stop.receipt") if sent and received else None
+            if not terminal_stop(receipt):
                 errors.append("stop_unconfirmed")
             else:
                 epoch += 1
-                if _read(job / "stop.receipt")["stop_epoch"] != epoch:
+                if receipt["stop_epoch"] != epoch:
                     errors.append("wrong_stop_epoch")
         if (job / "stop.error.json").exists() or (job / "stop.suppressed.json").exists():
             errors.append("stop_uncertain")

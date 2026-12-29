@@ -1,6 +1,7 @@
 """CPU-only regression tests for XR policy -> RoboTwin command construction."""
 import asyncio
 import copy
+import json
 import os
 from pathlib import Path
 import runpy
@@ -12,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from google.protobuf.json_format import MessageToDict
+from jsonschema import Draft202012Validator
 
 import lab
 import motion_probe
@@ -83,6 +85,28 @@ class TCP(unittest.TestCase):
         self.session(reject)
         self.assertEqual(self.worker.state['physics_step'], 0)
 
+    def test_policy_options_against_actual_robotwin_input(self):
+        async def previews(client, adapter, obs):
+            view = Snapshot(await client.describe(timeout=5), obs[1])
+            move_to = runpy.run_path(str(POLICY))['move_to']
+            for side in ('left', 'right'):
+                schema = view.caps['arm.' + side, 'move_eef']['input']
+                validator = Draft202012Validator(schema)
+                for options in ({}, {'position_tolerance_m': .001}, {'orientation_tolerance_rad': .02},
+                                {'speed_scale': .5}, {'path': 'line'}, {'gripper': .4}):
+                    cmd, _ = move_to(view, side, [0, 0, .31], expected_episode_id='17',
+                                     confirm_motion=False, **options)
+                    for key, val in options.items():
+                        self.assertEqual(cmd['action'][key], val)
+                    errors = list(validator.iter_errors(cmd['action']))
+                    if not options or 'gripper' in options:
+                        self.assertEqual(errors, [])
+                    else:
+                        self.assertTrue(any(e.validator == 'additionalProperties' and
+                                            next(iter(options)) in e.message for e in errors), errors)
+        self.session(previews)
+        self.assertEqual(self.worker.state['physics_step'], 0)
+
     def test_single_diagnostic_write(self):
         async def perform(client, adapter, obs):
             options = SimpleNamespace(mode='lift', arm='left', planner='mplib_RRT',
@@ -91,6 +115,24 @@ class TCP(unittest.TestCase):
                                               self.spec, self.base/'one')
             self.assertTrue(result['passed'])
             self.assertEqual(result['builder'], 'xr.move_to')
+            for phase in ('before', 'after'):
+                path = self.base / 'one' / f'observation-{phase}.json'
+                report = json.loads(path.read_text())
+                self.assertTrue(report['passed'])
+                self.assertEqual(len(report['views']), 3)
+        self.session(perform)
+        self.assertEqual(self.worker.state['steps'], 1)
+
+    def test_failed_post_read_preserves_receipt_without_retry(self):
+        async def perform(client, adapter, obs):
+            options = SimpleNamespace(mode='lift', arm='left', planner='mplib_RRT',
+                                      reference=None, xr_helper=True)
+            out = self.base / 'one'
+            with patch('xr_tcp.check_observation', side_effect=[{}, ValueError('skew')]):
+                with self.assertRaisesRegex(ValueError, 'skew'):
+                    await motion_probe.probe(client, adapter, obs, options, self.spec, out)
+            self.assertTrue((out / 'receipts.json').is_file())
+            self.assertFalse(json.loads((out / 'observation-after.json').read_text())['passed'])
         self.session(perform)
         self.assertEqual(self.worker.state['steps'], 1)
 
