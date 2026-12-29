@@ -1,4 +1,4 @@
-"""Check XR default observations and one optional B01 lift on a private loopback server."""
+"""Check XR default observations and one optional lift on a private loopback server."""
 import argparse
 import asyncio
 import base64
@@ -210,20 +210,24 @@ async def verify(adapter, out, lift, gateway):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--reference", type=Path, help="Passed B01 XR lift diagnostic")
-    parser.add_argument("--sim-write", action="store_true", help="Run one B01 left-arm 10 mm lift")
+    parser.add_argument("--case", choices=["B01", "C01"], default="B01")
+    parser.add_argument("--reference", type=Path, help="Passed XR lift diagnostic for this case")
+    parser.add_argument("--sim-write", action="store_true", help="Run one left-arm 10 mm lift")
     parser.add_argument("--gateway", action="store_true", help="Use an isolated XR gateway and verify handoff Stop")
     args = parser.parse_args()
     if args.sim_write != bool(args.reference):
         parser.error("real simulation requires both --sim-write and --reference")
     out = args.out.resolve()
-    adapter = prepare_adapter(out, args.reference)
+    adapter = prepare_adapter(out, args.reference, case=args.case)
     if not args.sim_write:
         from rap.simulation_recording import CLOCK, Steps
         adapter.training_read = Steps().read
         adapter.environment_state_semantics = dict(recording_clock=CLOCK)
     result = asyncio.run(verify(adapter, out, args.sim_write, args.gateway))
-    result.update(diagnostic_only=True, worker="robotwin" if args.sim_write else "fixture")
+    if not args.gateway and (json.loads((out / "STOP").read_text())["cause"] != "runtime_close"
+                             or (out / "rap_stop_seen").exists() or (out / "rap-stop.jsonl").exists()):
+        raise ValueError("unexpected inbound Stop on local close")
+    result.update(case=args.case, diagnostic_only=True, worker="robotwin" if args.sim_write else "fixture")
     (out / "summary.json").write_text(json.dumps(result))
     print(json.dumps(result))
 

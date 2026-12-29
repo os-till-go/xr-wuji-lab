@@ -187,6 +187,11 @@ class Gate:
         check_window(self.folder, self.deadline_ns)
         (self.folder / "rap_listening").touch(exist_ok=False)
 
+    def runtime_close(self):
+        """Keep the write latch during local teardown without recording an RPC."""
+        self.blocked = True
+        request_stop(self.folder, "runtime_close")
+
     def stop(self):
         self.blocked = True
         request_stop(self.folder, "rap_stop")

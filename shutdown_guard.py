@@ -5,6 +5,7 @@ a substitute for a missing stop receipt. Call before recording reap.intent.
 """
 import argparse
 import json
+import math
 from pathlib import Path
 
 from check_gateway import blockers
@@ -100,7 +101,37 @@ def motion_errors(folder, stop):
     return [] if ready and pending is None else ["missing_ready_or_reply"]
 
 
-def audit(job, folder):
+def confirmed_handoff(job, folder, stop, epoch, client_log):
+    """Match a single inbound Stop to an independent platform receive log."""
+    if (stop["cause"] != "rap_stop" or not (folder / "rap_stop_seen").is_file()
+            or any((job / name).exists() for name in ("stop.intent", "stop.receipt", "stop.error.json"))
+            or not (job / "cancel.intent").is_file()):
+        return False
+    before = _read(job / "before-stop.json")
+    suppressed = _read(job / "stop.suppressed.json")
+    if (slot_errors(before) or type(before.get("stop_epoch")) is not int or before["stop_epoch"] != epoch
+            or type(suppressed.get("at")) not in (int, float) or not math.isfinite(suppressed["at"])
+            or suppressed.get("reason") != "prior or uncertain stop"):
+        return False
+    server_log = folder / "rap-stop.jsonl"
+    if server_log.samefile(client_log):
+        return False
+    # Parse one JSON object per side. Duplicates or concatenated calls fail closed.
+    server, client = _read(server_log), _read(client_log)
+    for key in ("request_id", "operation_id"):
+        if not isinstance(server.get(key), str) or not server[key].strip() or client.get(key) != server[key]:
+            return False
+    return (server.get("ownership_handoff") is True and client.get("handoff") is True
+            and client.get("request_match") is True and client.get("event") == "completed"
+            and server.get("outcome") in ("result", "stopped") and server["outcome"] == client.get("outcome")
+            and all(row.get("status") == "succeeded" and row.get("stopped") is True
+                    and type(row.get("mono_ns")) is int and row["mono_ns"] >= stop["mono_ns"]
+                    for row in (server, client))
+            and type(server["unix_ns"]) is int and type(stop["unix_ns"]) is int
+            and stop["unix_ns"] <= server["unix_ns"] <= suppressed["at"] * 1e9)
+
+
+def audit(job, folder, *, handoff_client=None):
     """Inspect one submitted job. Also require fresh live checks at teardown."""
     errors = []
     try:
@@ -130,7 +161,10 @@ def audit(job, folder):
         if slot_errors(before) or type(epoch) is not int or epoch < 0:
             errors.append("invalid_initial_slot")
             epoch = -1
-        if (sent or received or (job / "cancel.intent").exists()
+        if handoff_client is not None:
+            if not confirmed_handoff(job, folder, stop, epoch, handoff_client):
+                errors.append("handoff_unconfirmed")
+        elif (sent or received or (job / "cancel.intent").exists()
                 or (folder / "rap_stop_seen").exists() or stop["cause"] != "turn_end"):
             receipt = _read(job / "stop.receipt") if sent and received else None
             if not terminal_stop(receipt):
@@ -139,7 +173,8 @@ def audit(job, folder):
                 epoch += 1
                 if receipt["stop_epoch"] != epoch:
                     errors.append("wrong_stop_epoch")
-        if (job / "stop.error.json").exists() or (job / "stop.suppressed.json").exists():
+        if (job / "stop.error.json").exists() or (
+                handoff_client is None and (job / "stop.suppressed.json").exists()):
             errors.append("stop_uncertain")
         if (job / "cancel.intent").exists() and _read(job / "cancel.receipt").get("accepted") is not True:
             errors.append("cancel_unconfirmed")
@@ -149,7 +184,7 @@ def audit(job, folder):
             errors.append("gateway_release_missing")
         elif type(after.get("stop_epoch")) is not int or after["stop_epoch"] != epoch:
             errors.append("gateway_epoch_changed")
-    except (OSError, ValueError, KeyError, AttributeError, TypeError):
+    except (OSError, ValueError, KeyError, AttributeError, TypeError, OverflowError):
         errors.append("incomplete_evidence")
     return errors
 
@@ -158,7 +193,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("job", type=Path)
     parser.add_argument("folder", type=Path)
+    parser.add_argument("--rap-port", type=int, default=50055,
+                        help="expected loopback simulator port for this evidence set")
+    parser.add_argument("--handoff-client", type=Path, help="Single independent inbound Stop terminal log")
     args = parser.parse_args()
-    failures = audit(args.job, args.folder)
+    if not 1 <= args.rap_port <= 65535:
+        parser.error("invalid RAP port")
+    ADDRESS = f"127.0.0.1:{args.rap_port}"
+    failures = audit(args.job, args.folder, handoff_client=args.handoff_client)
     print(json.dumps(dict(evidence_errors=failures, read_only=True)))
     raise SystemExit(int(bool(failures)))

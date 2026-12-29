@@ -67,6 +67,45 @@ class Shutdown(unittest.TestCase):
         self.assertEqual(audit(self.job, self.run), ["stop_unconfirmed", "stop_uncertain"])
         self.assertEqual(before, {p: p.read_bytes() for p in self.job.rglob("*") if p.is_file()})
 
+    def handoff(self):
+        Gate(self.run, 30).stop()
+        stop = json.loads((self.run / "STOP").read_text())
+        self.save("stop.suppressed.json", dict(at=stop["unix_ns"] / 1e9 + 1, reason="prior or uncertain stop"))
+        self.save("before-stop.json", self.slot)
+        self.save("cancel.intent", 1)
+        self.save("cancel.receipt", dict(accepted=True))
+        common = dict(request_id="r", operation_id="o", status="succeeded", outcome="result",
+                      stopped=True, mono_ns=stop["mono_ns"] + 1)
+        self.save("run/rap-stop.jsonl", dict(common, ownership_handoff=True, unix_ns=stop["unix_ns"] + 1))
+        self.client = dict(common, event="completed", handoff=True, request_match=True)
+        self.save("client.jsonl", self.client)
+        return self.job / "client.jsonl"
+
+    def test_independent_handoff(self):
+        path = self.handoff()
+        self.assertIn("stop_unconfirmed", audit(self.job, self.run))
+        self.assertEqual(audit(self.job, self.run, handoff_client=path), [])
+        self.assertTrue(audit(self.job, self.run, handoff_client=self.run / "rap-stop.jsonl"))
+        self.save("stop.intent", 1)
+        self.assertTrue(audit(self.job, self.run, handoff_client=path))
+
+    def test_mismatched_handoff(self):
+        path = self.handoff()
+        for change in (dict(request_id="x"), dict(operation_id=""), dict(handoff=False),
+                       dict(event="accepted"), dict(stopped=False), dict(request_match=False),
+                       dict(mono_ns=1), dict(outcome="stopped"), dict(status="failed")):
+            self.save("client.jsonl", dict(self.client, **change))
+            self.assertTrue(audit(self.job, self.run, handoff_client=path), change)
+        path.write_text((json.dumps(self.client) + "\n") * 2)
+        self.assertTrue(audit(self.job, self.run, handoff_client=path))
+
+    def test_handoff_requires_release(self):
+        path = self.handoff()
+        self.save("after.json", dict(self.slot, busy=True))
+        self.assertIn("gateway_release_missing", audit(self.job, self.run, handoff_client=path))
+        self.save("after.json", dict(self.slot, stop_epoch=4))
+        self.assertIn("gateway_epoch_changed", audit(self.job, self.run, handoff_client=path))
+
     def test_late_motion_record_despite_matched_reply_and_terminal_stop(self):
         trace = Trace(self.run, "one")
         trace.emit("dispatch")

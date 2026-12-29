@@ -160,8 +160,16 @@ def monitor(source_root, window, *, episode_s=1200, require_platform=False):
     # calls _stop_backend directly and must still allow replanning after an IK miss.
     anchor = "        # Keep the resource reserved until this stop has checked the cleanup result."
     edit("../../runtime.py", [
+        # _close() also calls stop(). Identify the caller explicitly since a
+        # remote request can supply exactly the same reason during shutdown.
+        ("    async def stop(self, scope, reason):",
+         "    async def stop(self, scope, reason, *, _local_close=False):"),
+        ('steps.append(lambda: self.stop("robot", "runtime stopping"))',
+         'steps.append(lambda: self.stop("robot", "runtime stopping", _local_close=True))'),
         (anchor, """        gate = getattr(self.motion, "lab_gate", None)
-        if gate is not None:
+        if gate is not None and _local_close:
+            gate.runtime_close()
+        elif gate is not None:
             gate.stop()
 """ + anchor),
     ])

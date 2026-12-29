@@ -102,6 +102,14 @@ class TestContinuity(unittest.TestCase):
         subprocess.run([sys.executable, "-c", SETUP + STOP],
                        cwd=self.folder, env=env, check=True, timeout=45)
 
+    def test_local_teardown_does_not_claim_inbound_stop(self):
+        root = stage(lab.RAP / "rap", self.folder / "runtime")
+        monitor(root, 30)
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(
+            map(str, (root, lab.ROOT, lab.ROOT / "tests"))))
+        subprocess.run([sys.executable, "-c", SETUP + CLOSE],
+                       cwd=self.folder, env=env, check=True, timeout=45)
+
     def test_failed_stop_is_recorded_without_confirmation(self):
         root = stage(lab.RAP / "rap", self.folder / "runtime")
         monitor(root, 30)
@@ -109,6 +117,26 @@ class TestContinuity(unittest.TestCase):
             map(str, (root, lab.ROOT, lab.ROOT / "tests"))))
         subprocess.run([sys.executable, "-c", SETUP + FAILED_STOP],
                        cwd=self.folder, env=env, check=True, timeout=45)
+
+
+CLOSE = """
+import asyncio
+from rap.runtime import Runtime
+from rap.adapters.robotwin.sim_watch import request_stop
+
+async def check():
+    runtime = Runtime(adapter.capabilities, adapter, adapter, devices=adapter.devices,
+                      runtime_id="wuji-lab-sim", env=adapter.env)
+    request_stop(Path.cwd(), "turn_end")
+    worker.call = Mock(wraps=worker.call)
+    await runtime.close()
+    worker.call.assert_called_once_with("stop")
+    assert adapter.lab_gate.blocked
+    assert status(Path.cwd())["stop_cause"] == "turn_end"
+    assert not Path("rap_stop_seen").exists()
+    assert not Path("rap-stop.jsonl").exists()
+asyncio.run(check())
+"""
 
 
 FAILED_STOP = """

@@ -4,11 +4,11 @@
 
 **从 [分类抓取实验单](docs/SORTING.md) 开始。** 默认 B01，RoboTwin 的 `blocks_ranking_rgb / demo_randomized / 100000`。先验证初态、关节和末端动作，再用 XR Brain 跑完整任务。
 
-**[当前实验状态](docs/NEXT_RUN.md)**　C03、C04、C05、B02 本轮均已受理。B02 中止后缺少平台交接 Stop 终态回执，正式队列保持 HOLD，禁止重发或清除 STOP。[原实验机复核](docs/reports/xr-b02-site-20261229.md)已核对 B02 原始轨迹和视觉回执，[B01 隔离实验](docs/reports/xr-default-observation-20261229.md)已验证默认 10 项观测、三路动作末帧和动作后的网关交接。
+**[Phase 1 末轮验收](docs/reports/phase1-acceptance-20261229.md)**　B01 连续执行 3 个动作，9 张回执图像逐张匹配。C01 在派发前因参数不兼容中止。本轮两局均未达标，独立运动中断验证通过。[旧 B02](docs/NEXT_RUN.md) 缺少停止终态，仍保留 HOLD，禁止重发或清除 STOP。
 
 **[仿真连续运行与中断排查](docs/SORTING.md#连续运行一局)**　已配置的仿真机可用 `python lab.py robotwin --case B01 --sim-write --continuous` 一次完成关节、抬升检查并启动新局。当前会话授权与指令提交在 XR Brain 中完成。只读进度见 `sim_watch.py`。
 
-**[Phase 2 · 四组模型对照](experiments/phase2/README.md)**　在相同初态下交叉比较 GPT / RUA-R1 决策与 π0.5 / Ora 执行。先核验接入，再做 B01、C01 共 8 局。其余组合按结果选做。[首轮清单](experiments/phase2/core_trials.csv) 仅为计划。
+**[Phase 2 · 四组模型对照](experiments/phase2/README.md)**　在相同初态下交叉比较 GPT / RUA-R1 决策与 π0.5 / Ora 执行。先核验接入，再做 B01、C01 共 8 局。其余组合按结果选做。[离线预检](experiments/phase2/preflight.md)发现关节控制与夹爪反馈不兼容，正式局尚未开始。
 
 **当前可跑**　CPU 自检、RoboTwin 模拟设备启动器、DexJoCo-X 环境自检、旧部署只读盘点。两个模拟器需要各自的环境和资产。仓库没有内置抓瓶权重、真机控制入口或已打通的 XR→π0.5 执行器。
 

@@ -121,7 +121,7 @@ async def verify(adapter, out):
         await runtime.close()
 
 
-def prepare_adapter(out, reference_dir):
+def prepare_adapter(out, reference_dir, *, case="B01"):
     """Set up one monitored simulator or a CPU-only test worker for diagnostics."""
     lab.check_sources()
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -133,13 +133,13 @@ def prepare_adapter(out, reference_dir):
     from rap.adapters.robotwin.adapter import RobotwinAdapter
     if Path(sys.modules[RobotwinAdapter.__module__].__file__).resolve().parents[3] != root:
         raise RuntimeError("expected the private monitored adapter")
-    spec = lab.select("B01")
+    spec = lab.select(case)
     if reference_dir is not None:
         diagnosis = json.loads((reference_dir / "diagnosis.json").read_text())
         intent = json.loads((reference_dir / "intent.json").read_text())
         if (diagnosis.get("passed") is not True or diagnosis.get("builder") != "xr.move_to"
                 or diagnosis.get("mode") != "lift" or any(intent.get(k) != v for k, v in spec.items())):
-            raise ValueError("expected a matching B01 lift diagnostic")
+            raise ValueError(f"expected a matching {case} lift diagnostic")
         reset = json.loads((reference_dir / "reset.json").read_text())
         os.environ["ROBOTWIN_PLANNER"] = "mplib_RRT"
     else:
