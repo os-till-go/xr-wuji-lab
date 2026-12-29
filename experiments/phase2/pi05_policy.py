@@ -71,6 +71,16 @@ def validate_actions(actions):
     return values
 
 
+def verified_actions(reply):
+    values = validate_actions(reply["actions"])
+    # JSON preserves values but not the dtype used by OpenPI's digest.
+    for dtype in (np.float64, np.float32):
+        array = values.astype(dtype)
+        if np.array_equal(array, values) and digest(array) == reply["action_sha256"]:
+            return values
+    raise ValueError("action digest mismatch")
+
+
 def load(folder, device):
     from openpi.policies.policy_config import create_trained_policy
 

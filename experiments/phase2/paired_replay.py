@@ -20,13 +20,7 @@ def read(path):
 def checked_actions(reply, index, prompt):
     if (reply["prompt"], reply["seed"], reply["frame"]) != (prompt, 42 + index, f"frame-{index}.npz"):
         raise ValueError("wrong prompt, seed or input frame")
-    values = policy.validate_actions(reply["actions"])
-    # JSON preserves values but not the dtype used by OpenPI's digest.
-    for dtype in (np.float64, np.float32):
-        array = values.astype(dtype)
-        if np.array_equal(array, values) and probe.digest(array) == reply["action_sha256"]:
-            return values
-    raise ValueError("action digest mismatch")
+    return policy.verified_actions(reply)
 
 
 def load_pair(ref, source, comparison):

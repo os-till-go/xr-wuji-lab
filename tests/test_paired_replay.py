@@ -1,5 +1,9 @@
 """CPU tests for the paired simulation replay, including the native dispatch loop."""
+import base64
+import hashlib
+import io
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -12,6 +16,7 @@ import cases
 from experiments.phase2 import paired_replay as pair
 from experiments.phase2 import pi05_policy as policy
 from experiments.phase2 import robotwin_probe as probe
+from experiments.phase2 import review_run as review
 
 
 class Worker:
@@ -154,3 +159,156 @@ class Pairs(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "rgb"):
             self.play()
         self.assertEqual([w.rows for w in self.workers], [64])
+
+
+class FixedRuns(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.spec = cases.select("B01")
+        self.reference = self.root / "reset"
+        self.reference.mkdir()
+        probe.capture(Worker(self.spec), self.spec, self.reference, 0)
+
+    def simulate(self, mode, chunks=2, value=0.5, succeeds=False):
+        folder = self.root / mode
+        folder.mkdir()
+        worker = Worker(self.spec)
+        if succeeds:
+            worker.env.check_success = lambda: worker.steps == 34
+            worker.env_state = lambda: dict(self.spec, steps=worker.rows, physics_step=worker.steps,
+                                            success=worker.steps >= 34, done=worker.steps >= 34)
+        reset = probe.capture(worker, self.spec, folder, 0)
+        args = SimpleNamespace(fixed_prompt=mode, chunks=chunks, brain_site=None, rows=32,
+                               reset=self.reference, checkpoint="unused", device="cpu")
+        actions = np.full((32, 14), value, np.float32)
+        stream = io.StringIO()
+        for i, goal in enumerate(probe.fixed_plan(self.spec, mode, chunks)):
+            reply = dict(frame=f"frame-{i}.npz", prompt=goal, seed=42 + i, images={"head": str(i)},
+                         token_sha256=goal, actions=actions.tolist(), device="cpu",
+                         action_sha256=probe.digest(actions))
+            stream.write(json.dumps(reply) + "\n")
+        stream.seek(0)
+        with patch.dict(os.environ, OPENPI_PYTHON="unused"), patch("select.select", return_value=([1], [], [])), \
+                patch("subprocess.Popen") as start, patch("time.sleep"):
+            child = start.return_value.__enter__.return_value
+            child.stdin, child.stdout, child.returncode = io.StringIO(), stream, 0
+            probe.run_policy(worker, self.spec, folder, args, reset)
+        return folder
+
+    def test_original_task_replanned_until_early_success(self):
+        folder = self.simulate("task", 3, succeeds=True)
+        data = review.review(folder)
+        self.assertEqual(data["summary"]["rows"], 34)
+        self.assertTrue(data["summary"]["success"])
+        self.assertEqual([row["instruction"] for row in data["timeline"][1:]],
+                         [self.spec["instruction"]] * 2)
+        self.assertFalse((folder / "request-2.json").exists())
+
+    def test_caps_and_exclusion(self):
+        for case, n in (("B01", 38), ("C01", 25)):
+            spec = cases.select(case)
+            self.assertEqual(len(probe.fixed_plan(spec, "task", None)), n)
+            for count in (0, True, n + 1):
+                with self.assertRaises(ValueError):
+                    probe.fixed_plan(spec, "a", count)
+        with patch("sys.argv", ["probe", "--reference", "ref", "--out", "out", "--brain-site",
+                                "site", "--fixed-prompt", "task"]), patch("sys.stderr", io.StringIO()):
+            with self.assertRaises(SystemExit):
+                probe.main()
+
+    def test_html_and_comparison(self):
+        a, b = self.simulate("a"), self.simulate("b", value=0.25)
+        out = self.root / "review"
+        with patch("sys.argv", ["review", "--run", str(a), "--against", str(b), "--out", str(out)]), \
+                patch("builtins.print"):
+            review.main()
+        report = pair.read(out / "review.json")
+        self.assertEqual(report["runs"][0]["summary"]["stop"], "probe_limit")
+        self.assertEqual(report["comparison"]["b_minus_a_mm"][0]["objects"]["block1"]["left_mm"], -250.)
+        self.assertEqual((out / "index.html").read_text(encoding="utf8").count("data:image/png;base64,"), 18)
+
+    def test_no_change_is_a_valid_observation(self):
+        a, b = self.simulate("a"), self.simulate("b")
+        result = review.compare(a, b, review.review(a), review.review(b))
+        self.assertEqual(result["first_block_delta"]["joint_max_rad"], 0)
+
+    def test_no_cross_reset_comparison(self):
+        a, b = self.simulate("a"), self.simulate("b")
+        path = b / "frame-0.json"
+        record = pair.read(path)
+        record["objects_xyz_wxyz"]["block2"][0] += 0.01
+        path.write_text(json.dumps(record))
+        with self.assertRaisesRegex(ValueError, "replay drift"):
+            review.compare(a, b, review.review(a), review.review(b))
+
+    def test_reject_prompt_drift_and_extra_dispatch(self):
+        folder = self.simulate("task")
+        path = folder / "request-1.json"
+        original = pair.read(path)
+        path.write_text(json.dumps(dict(original, prompt="different")))
+        with self.assertRaisesRegex(ValueError, "wrong fixed"):
+            review.review(folder)
+        path.write_text(json.dumps(original))
+        probe.write_json(folder / "request-2.json", original)
+        with self.assertRaisesRegex(ValueError, "history"):
+            review.review(folder)
+
+    def test_incomplete_stop_is_not_failure(self):
+        folder = self.simulate("task")
+        (folder / "STOP").write_text('{"cause":"deadline"}')
+        with self.assertRaisesRegex(ValueError, "terminal evidence"):
+            review.review(folder)
+
+    def brain_fixture(self, interrupted):
+        folder = self.simulate("a", chunks=1)
+        (folder / "fixed.json").unlink()
+        if interrupted:
+            (folder / "terminal.json").unlink()
+            (folder / "STOP").unlink()
+        else:
+            (folder / "STOP").write_text('{"cause":"brain_stop"}')
+        probe.write_json(folder / "session.json", dict(session="s", model="G"))
+        reply = pair.read(folder / "reply-0.json")
+        previous = dict(instruction=reply["prompt"], token_sha256=reply["token_sha256"],
+                        executed_rows=32, physics_steps=32)
+        for i in (0, 1):
+            items = review.brain.content(self.spec, folder, i, previous if i else None)
+            probe.write_json(folder / f"input-{i}.json", dict(sessionId="s", requestId=str(i), content=items))
+            probe.write_json(folder / f"accepted-{i}.json", dict(accepted=True))
+            message = items[:1]
+            for item in items[1:]:
+                png = base64.b64decode(item["data"])
+                h = hashlib.sha256(png).hexdigest()
+                path = self.root / h[:2] / h
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(png)
+                message.append(dict(type="image", attachment=dict(name=item["name"], mediaType="image/png",
+                                                                   attachmentId="sha256:" + h)))
+            events = [dict(type="turn/start", data=dict(turn=i)), dict(type="user/message", data=dict(content=message))]
+            if i and interrupted:
+                reason = dict(kind="error", error=dict(message='422: {"type":"budget_exceeded"}'))
+            else:
+                decision = dict(frame=i, op="stop" if i else "execute", instruction="" if i else reply["prompt"])
+                probe.write_json(folder / f"decision-{i}.json", decision)
+                answer = dict(source=dict(kind="model", model="G"), content=[dict(type="text", text=json.dumps(decision))])
+                events.append(dict(type="assistant/message", data=dict(turn=i, message=answer)))
+                reason = dict(kind="completed")
+            events.append(dict(type="turn/end", data=dict(turn=i, reason=reason)))
+            probe.write_json(folder / f"events-{i}.json", events)
+        return folder
+
+    def test_task_and_brain(self):
+        task = self.simulate("task")
+        brain = self.brain_fixture(False)
+        result = review.compare(task, brain, review.review(task), review.review(brain, self.root, 2))
+        self.assertTrue(result["diagnostic_only"])
+
+    def test_budget_failure_only_shows_executed_prefix(self):
+        brain = self.brain_fixture(True)
+        data = review.review(brain, self.root, 2, interrupted=True)
+        self.assertEqual(data["summary"]["outcome"], "interrupted")
+        self.assertNotIn("success", data["summary"])
+        self.assertEqual(len(data["timeline"]), 2)
+        self.assertEqual(data["timeline"][-1]["rows"], 32)

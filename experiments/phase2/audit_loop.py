@@ -5,14 +5,11 @@ from pathlib import Path
 
 import cases
 from experiments.phase2.brain import content, decision, verify_feedback, verify_turn
-from experiments.phase2.pi05_policy import validate_actions
-from experiments.phase2.robotwin_probe import digest
+from experiments.phase2.pi05_policy import verified_actions
 
 
 def trace(rows, before, after, reply):
-    actions = validate_actions(reply["actions"])
-    if digest(actions) != reply["action_sha256"]:
-        raise ValueError("policy actions changed")
+    actions = verified_actions(reply)
     if (not rows or len(rows) > 32 or len(rows) != after["steps"] - before["steps"]
             or (len(rows) != 32 and not after["done"])):
         raise ValueError("unexpected dispatch count")

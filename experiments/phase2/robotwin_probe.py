@@ -124,6 +124,19 @@ def execute_chunk(worker, actions, rows, stop, journal):
         env.check_success = judge
 
 
+def fixed_plan(spec, mode, chunks):
+    """Freeze the instruction only. Reobserve and replan at every boundary."""
+    from experiments.phase2.pi05_policy import SUBGOALS
+
+    a, b = SUBGOALS[spec["case"]]
+    prompt = {"task": spec["instruction"], "a": a, "b": b}[mode]
+    limit = (spec["step_limit"] + 31) // 32
+    count = limit if chunks is None else chunks
+    if not prompt.strip() or type(count) is not int or not 1 <= count <= limit:
+        raise ValueError("invalid fixed prompt or chunk budget")
+    return (prompt,) * count
+
+
 def run_policy(worker, spec, folder, args, reset):
     """Stream one decision at a time to the only process allowed to produce joint commands."""
     import select
@@ -150,6 +163,11 @@ def run_policy(worker, spec, folder, args, reset):
         from experiments.phase2.brain import Brain
         brain = Brain(args.brain_site, folder)
     script = SUBGOALS[spec["case"]]
+    if args.fixed_prompt:
+        script = fixed_plan(spec, args.fixed_prompt, args.chunks)
+        write_json(folder / "fixed.json", dict(case=spec["case"], mode=args.fixed_prompt,
+                                               chunks=len(script), device=args.device,
+                                               instruction_sha256=spec["instruction_sha256"]))
     previous = None
     cause = None
     with (folder / "actions.jsonl").open("x") as journal, subprocess.Popen(
@@ -225,15 +243,21 @@ def main():
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--device", choices=["cpu", "cuda:0"], default="cpu")
     parser.add_argument("--rows", type=int, default=32)
-    parser.add_argument("--brain-site", type=Path, help="dedicated private read-only XR site")
-    parser.add_argument("--chunks", type=int, help="decision budget for --brain-site")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--fixed-prompt", choices=["task", "a", "b"],
+                      help="no Brain, repeat original task or a fixed subgoal from reset")
+    mode.add_argument("--brain-site", type=Path, help="dedicated private read-only XR site")
+    parser.add_argument("--chunks", type=int, help="block budget for Brain or fixed prompt")
     args = parser.parse_args()
     if args.brain_site:
         if not args.sim_write or not args.chunks or args.chunks < 1 or args.rows != 32:
             parser.error("--brain-site requires --sim-write, a positive --chunks budget and 32 rows")
         args.brain_site = args.brain_site.resolve(strict=True)
+    elif args.fixed_prompt:
+        if not args.sim_write or args.rows != 32 or (args.chunks is not None and args.chunks < 1):
+            parser.error("--fixed-prompt requires --sim-write, 32 rows and positive budget")
     elif args.chunks is not None:
-        parser.error("--chunks requires --brain-site")
+        parser.error("--chunks requires --brain-site or --fixed-prompt")
     if args.sim_write:
         if not (args.reset and args.checkpoint and 1 <= args.rows <= 32):
             parser.error("--sim-write requires --reset, --checkpoint and 1..32 rows")
@@ -245,6 +269,8 @@ def main():
     if ref["case"] not in OBJECTS:
         raise ValueError("probe supports B01 and C01 only")
     spec = cases.select(ref["case"])
+    if args.fixed_prompt:
+        fixed_plan(spec, args.fixed_prompt, args.chunks)
     root = Path(os.environ["ROBOTWIN_ROOT"]).resolve(strict=True)
     sys.path.insert(0, str(Path(cases.__file__).resolve().parent / "vendor/xr-harness/rap-runtime/src"))
     from rap.adapters.robotwin.worker import Env

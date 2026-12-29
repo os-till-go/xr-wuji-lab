@@ -10,6 +10,8 @@
 
 **[Phase 2 · 四组模型对照](experiments/phase2/README.md)**　在相同初态下交叉比较 GPT / RUA-R1 决策与 π0.5 / Ora 执行。XR Brain 调用原生 π0.5 的仿真开发局中，C01 双罐入盒自主达标，B01 排序在第 480 行后因决策服务额度耗尽中断。两项均已完成同帧改令对照。四组正式样本为 0，首批计划为 B01、C01 共 8 局。[闭环结果与审计](experiments/phase2/brain-loop.md) · [改令对照](experiments/phase2/robotwin-pi05.md#同帧对照实测)
 
+**[语言选物与纯策略对照](experiments/phase2/language-controls.md)**　从已存轨迹导出三视角回放，在同初态比较任务原文与 GPT 调度，分开检查起始选物和途中改令。另提供 Ora 官方 ABC 单局入口。新增实验待跑。
+
 **当前可跑**　CPU 自检、RoboTwin 模拟设备启动器、DexJoCo-X 环境自检、旧部署只读盘点。配置好私有 core、模型路由、仿真环境和权重的实验机还可运行 XR Brain → π0.5 的外部调度仿真。平台自带 VLA 网关的适配和停止交接仍待核验。[接入条件](experiments/phase2/preflight.md)
 
 ## 在另一台 Linux 电脑开始
