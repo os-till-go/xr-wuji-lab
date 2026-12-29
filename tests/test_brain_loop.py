@@ -7,7 +7,7 @@ import unittest
 
 import numpy as np
 
-from experiments.phase2.audit_loop import trace
+from experiments.phase2.audit_loop import budget_error, trace
 from experiments.phase2.brain import decision, verify_turn
 from experiments.phase2.robotwin_probe import digest
 
@@ -71,6 +71,19 @@ class Decisions(unittest.TestCase):
         self.items[0] = dict(type="text", text="review frame 0")
         with self.assertRaises(ValueError):
             self.verify()
+
+    def test_budget_refusal_requires_provider_error_without_a_decision(self):
+        failure = dict(kind="error", error=dict(message='422: {"type":"budget_exceeded"}'))
+        events = [*self.events[:2], dict(type="turn/end", data=dict(turn=2, reason=failure))]
+        budget_error(events, "G")
+        for extra in [self.events[2], dict(type="tool/call"), dict(type="permission/preset"),
+                      dict(type="request/context", data=dict(model="other"))]:
+            with self.assertRaises(ValueError):
+                budget_error(events + [extra], "G")
+        for message in ['429: {"type":"budget_exceeded"}', '422: {"type":"invalid_request"}']:
+            failure["error"]["message"] = message
+            with self.assertRaises(ValueError):
+                budget_error(events, "G")
 
 
 class MotionTrace(unittest.TestCase):

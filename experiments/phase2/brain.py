@@ -65,6 +65,22 @@ def content(spec, folder, index, previous, final=False):
     return items
 
 
+def verify_feedback(events, items, objects):
+    messages = [e["data"]["content"] for e in events if e["type"] == "user/message"
+                and any(i["type"] == "image" for i in e["data"]["content"])]
+    message, = messages
+    original = [i for i in message if i["type"] == "text"]
+    if items[0] not in original:
+        raise ValueError("unmatched feedback text")
+    attachments = [i["attachment"] for i in message if i["type"] == "image"]
+    for item, att in zip(items[1:], attachments, strict=True):
+        png = base64.b64decode(item["data"], validate=True)
+        digest = hashlib.sha256(png).hexdigest()
+        if (att["name"] != item["name"] or att["attachmentId"] != "sha256:" + digest
+                or att["mediaType"] != "image/png" or (objects / digest[:2] / digest).read_bytes() != png):
+            raise ValueError("unmatched Brain attachment")
+
+
 def verify_turn(events, items, model, objects):
     def data(kind):
         return [e["data"] for e in events if e["type"] == kind]
@@ -81,18 +97,7 @@ def verify_turn(events, items, model, objects):
     if (source["kind"] != "model" or source["model"] != model
             or any(c["model"] != model for c in data("request/context"))):
         raise ValueError("unexpected Brain model")
-    messages = [m["content"] for m in data("user/message") if any(i["type"] == "image" for i in m["content"])]
-    message, = messages
-    original = [i for i in message if i["type"] == "text"]
-    if items[0] not in original:
-        raise ValueError("unmatched feedback text")
-    attachments = [i["attachment"] for i in message if i["type"] == "image"]
-    for item, att in zip(items[1:], attachments, strict=True):
-        png = base64.b64decode(item["data"], validate=True)
-        digest = hashlib.sha256(png).hexdigest()
-        if (att["name"] != item["name"] or att["attachmentId"] != "sha256:" + digest
-                or att["mediaType"] != "image/png" or (objects / digest[:2] / digest).read_bytes() != png):
-            raise ValueError("unmatched Brain attachment")
+    verify_feedback(events, items, objects)
     if answer["turn"] != start["turn"]:
         raise ValueError("unmatched reply")
     text, = [i["text"] for i in answer["message"]["content"] if i["type"] == "text"]

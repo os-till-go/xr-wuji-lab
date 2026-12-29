@@ -8,9 +8,9 @@
 
 **[仿真连续运行与中断排查](docs/SORTING.md#连续运行一局)**　已配置的仿真机可用 `python lab.py robotwin --case B01 --sim-write --continuous` 一次完成关节、抬升检查并启动新局。当前会话授权与指令提交在 XR Brain 中完成。只读进度见 `sim_watch.py`。
 
-**[Phase 2 · 四组模型对照](experiments/phase2/README.md)**　在相同初态下交叉比较 GPT / RUA-R1 决策与 π0.5 / Ora 执行。先核验接入，再做 B01、C01 共 8 局。其余组合按结果选做。[离线预检](experiments/phase2/preflight.md)发现 XR 模板的关节控制与夹爪反馈不兼容。[原生 π0.5 接入实验](experiments/phase2/robotwin-pi05.md)单独核对 RoboTwin 输入、策略动作与原生裁判。正式局尚未开始。
+**[Phase 2 · 四组模型对照](experiments/phase2/README.md)**　在相同初态下交叉比较 GPT / RUA-R1 决策与 π0.5 / Ora 执行。XR Brain 调用原生 π0.5 的仿真开发局中，C01 双罐入盒自主达标，B01 排序在第 480 行后因决策服务额度耗尽中断。两项均已完成同帧改令对照。四组正式样本为 0，首批计划为 B01、C01 共 8 局。[闭环结果与审计](experiments/phase2/brain-loop.md) · [改令对照](experiments/phase2/robotwin-pi05.md#同帧对照实测)
 
-**当前可跑**　CPU 自检、RoboTwin 模拟设备启动器、DexJoCo-X 环境自检、旧部署只读盘点。两个模拟器需要各自的环境和资产。仓库没有内置抓瓶权重、真机控制入口或已打通的 XR→π0.5 执行器。
+**当前可跑**　CPU 自检、RoboTwin 模拟设备启动器、DexJoCo-X 环境自检、旧部署只读盘点。配置好私有 core、模型路由、仿真环境和权重的实验机还可运行 XR Brain → π0.5 的外部调度仿真。平台自带 VLA 网关的适配和停止交接仍待核验。[接入条件](experiments/phase2/preflight.md)
 
 ## 在另一台 Linux 电脑开始
 
