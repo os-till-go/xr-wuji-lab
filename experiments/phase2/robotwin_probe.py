@@ -1,4 +1,4 @@
-"""Isolated RoboTwin diagnostic. No platform connection, queue, RPC server or hardware."""
+"""Isolated RoboTwin diagnostic with optional read-only Brain decisions. No hardware."""
 import argparse
 import hashlib
 import json
@@ -125,7 +125,7 @@ def execute_chunk(worker, actions, rows, stop, journal):
 
 
 def run_policy(worker, spec, folder, args, reset):
-    """Execute two scripted instructions. This is never a Brain trial."""
+    """Stream one decision at a time to the only process allowed to produce joint commands."""
     import select
     import subprocess
     from experiments.phase2.pi05_policy import SUBGOALS
@@ -145,14 +145,34 @@ def run_policy(worker, spec, folder, args, reset):
     def stopped():
         return stop.exists() or time.monotonic() - started >= 1200
 
-    previous_tokens = None
+    brain = None
+    if args.brain_site:
+        from experiments.phase2.brain import Brain
+        brain = Brain(args.brain_site, folder)
+    script = SUBGOALS[spec["case"]]
+    previous = None
+    cause = None
     with (folder / "actions.jsonl").open("x") as journal, subprocess.Popen(
         cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
         cwd=Path(cases.__file__).resolve().parent, env=env,
     ) as process:
         try:
-            for index, prompt in enumerate(SUBGOALS[spec["case"]]):
-                if stopped() or worker.env_state()["done"]:
+            for index in range((args.chunks if brain else len(script)) + 1):
+                state = worker.env_state()
+                final = state["done"] or index == (args.chunks if brain else len(script))
+                if stopped():
+                    break
+                if brain:
+                    step = brain.decide(spec, index, previous, stopped, final)
+                    if step["op"] == "stop":
+                        cause = "done" if state["done"] else "probe_limit" if final else "brain_stop"
+                        break
+                    prompt = step["instruction"]
+                elif final:
+                    break
+                else:
+                    prompt = script[index]
+                if stopped():
                     break
                 frame = folder / f"frame-{index}.npz"
                 request = dict(frame=str(frame), prompt=prompt, seed=42 + index)
@@ -164,11 +184,19 @@ def run_policy(worker, spec, folder, args, reset):
                 write_json(folder / f"reply-{index}.json", reply)
                 if (reply["frame"], reply["prompt"], reply["seed"]) != (frame.name, prompt, request["seed"]):
                     raise ValueError("policy reply mismatch")
-                if reply["token_sha256"] == previous_tokens:
+                if (previous and previous["instruction"] != prompt
+                        and reply["token_sha256"] == previous["token_sha256"]):
                     raise ValueError("token sequence unchanged after instruction update")
-                previous_tokens = reply["token_sha256"]
                 execute_chunk(worker, reply["actions"], args.rows, stopped, journal)
-                capture(worker, spec, folder, index + 1)
+                updated = capture(worker, spec, folder, index + 1)
+                previous = dict(instruction=prompt, token_sha256=reply["token_sha256"],
+                                executed_rows=updated["env"]["steps"] - state["steps"],
+                                physics_steps=updated["env"]["physics_step"] - state["physics_step"])
+                if not stopped() and (previous["executed_rows"] == 0 or previous["physics_steps"] == 0):
+                    raise RuntimeError("no action feedback")
+        except InterruptedError:
+            if not stopped():
+                raise
         finally:
             process.stdin.close()
             try:
@@ -180,7 +208,7 @@ def run_policy(worker, spec, folder, args, reset):
             raise RuntimeError("diagnostic policy failed")
     terminal = worker.env_state()
     if not stop.exists():
-        write_json(stop, dict(cause="deadline" if stopped() else "done" if terminal["done"] else "probe_limit"))
+        write_json(stop, dict(cause="deadline" if stopped() else cause or ("done" if terminal["done"] else "probe_limit")))
     time.sleep(0.25)
     if terminal != worker.env_state():
         raise RuntimeError("motion after stop")
@@ -197,7 +225,15 @@ def main():
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--device", choices=["cpu", "cuda:0"], default="cpu")
     parser.add_argument("--rows", type=int, default=32)
+    parser.add_argument("--brain-site", type=Path, help="dedicated private read-only XR site")
+    parser.add_argument("--chunks", type=int, help="decision budget for --brain-site")
     args = parser.parse_args()
+    if args.brain_site:
+        if not args.sim_write or not args.chunks or args.chunks < 1 or args.rows != 32:
+            parser.error("--brain-site requires --sim-write, a positive --chunks budget and 32 rows")
+        args.brain_site = args.brain_site.resolve(strict=True)
+    elif args.chunks is not None:
+        parser.error("--chunks requires --brain-site")
     if args.sim_write:
         if not (args.reset and args.checkpoint and 1 <= args.rows <= 32):
             parser.error("--sim-write requires --reset, --checkpoint and 1..32 rows")
