@@ -43,3 +43,42 @@ probe_frame done "$LONG_C" 8 --chunks 25 --objects "$OBJECTS"
 XR 的本地模型声明中，空的 reasoningEfforts 映射导致会话拒收。关闭该路由的推理档位选择并移除 agent-default-model 中的 reasoningEffort 后受理。XR 会先尝试生成会话标题。只接一次 HTTP 连接的测试程序提前退出，改为等待三图主请求后，回环接口验证通过。此次接口测试使用固定应答，仅检查传输。三个 PNG 与 XR 输入逐字节一致。完整请求带有 37 个工具定义，使用官方模板、关闭思考输出后，实测首帧 18,883 个输入 token。受测模型只应返回子目标或停止，工具调用会被校验器拒绝。
 
 模型权重、密钥、原始请求、图片、会话和回答均留在实验机私有目录。[RUA-R1 官方版本](https://huggingface.co/RLinf/RUA-R1/tree/8451de50624d8e4dfa6b16a73379be9ee3a25fb3)
+
+### 私有回环服务与核验
+
+使用 Hugging Face 模型 API 在上述 revision 的 `?blobs=true` 响应作为 MANIFEST。CHECKPOINT 包含该版本的全部 safetensors、JSON 和 Jinja 文件。服务启动前校验模型 ID、revision、26 项文件清单的固定摘要、文件大小以及各自的 LFS SHA-256 或 Git blob ID。只传这两个参数可离线核验文件后退出。
+
+本次服务使用 Python 3.11、PyTorch 2.10.0+cu128 和 Transformers 5.19.0，隐藏 GPU，使用 CPU BF16 和 SDPA。官方建议采样温度 0.6、top_p 0.90、top_k 20。单帧诊断每次独立设种子 42，关闭思考输出，最多生成 192 个 token，拒绝长度截断。保留 XR 发送的系统消息、工具和用户上下文。三路相机只接受 320 × 240 的内联 PNG。标题请求使用固定标题，不占决策数。服务通过 SSE 注释保持连接，不添加回答内容。
+
+SITE 使用独立空设备 core，设置模型 ID 为 `RLinf/RUA-R1`，baseURL 指向本机空闲回环端口的 `/v1`。沿用该站点同目录私有 secrets.json 中的本地凭据。XR 模型请求和流空闲超时均为 600 秒。用新的工作目录启动服务，等到输出 `Ready for XR decision probes` 后再启动 core，以上文的四帧顺序依次执行。每份主请求独立计数，即使模型未输出合法 JSON 也保留记录。不要覆盖或补发同一份记录。
+
+```bash
+umask 077
+mkdir -p runs
+PROVIDER=$(mktemp -d "$PWD/runs/rua-XXXXXXXX")/provider
+CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 OMP_NUM_THREADS=12 MKL_NUM_THREADS=12 \
+    nice -n 14 "$RUA_PYTHON" -m experiments.phase2.rua_local \
+    --checkpoint "$CHECKPOINT" --manifest "$MANIFEST" --site "$SITE" --out "$PROVIDER" --count 4
+```
+
+服务收到指定数量的主请求后退出。在 PROVIDER 下创建 STOP 可在请求之间终止等待。停止时另行关闭本次专用 core 并复核端口。服务仅适用于单轮诊断，不接收含多轮历史的闭环请求。
+
+离线复核时，FROZEN 是未传站点时生成的输入目录，GPT、RUA 分别是两次回放的输出根目录。两个 OBJECTS 指向各自 core 的附件对象。按实际提交顺序将请求编号与样本名配对。
+
+```bash
+audit_sample() {
+  "$ROBOTWIN_PYTHON" -m experiments.phase2.audit_probes \
+    --frozen "$FROZEN/$1" --gpt "$GPT/$1" --gpt-objects "$GPT_OBJECTS" \
+    --rua "$RUA/$1" --rua-objects "$RUA_OBJECTS" --provider "$PROVIDER" --index "$2"
+}
+audit_sample start 0
+audit_sample miss 1
+audit_sample stuck 2
+audit_sample done 3
+```
+
+核验器重算完整输入摘要，逐条核对会话来源、三图附件、模型端实际收到的任务文本与图像顺序、原始回答和 XR 回执。`invalid` 表示模型输出未通过 JSON 或字段校验，`invalid_terminal` 表示成功终帧未按要求停止。传输异常、附件不符或缺少证据会使核验退出，不归类为模型答错。
+
+### 长请求传输检查
+
+用官方分片加载视觉编码器和前四个语言层，完整初始输入在 12 个 CPU 线程下的四层预填充用时 24.65 秒。考虑到全模型有 64 层，另用固定应答延迟 345 秒做传输测试。XR 单次受理，345.72 秒后取得固定应答，独立 core 正常释放。该项只验证等待期间的 SSE 连接，未运行全模型。两端各 157 项测试通过。

@@ -8,6 +8,7 @@ import unittest
 import numpy as np
 
 from experiments.phase2.audit_loop import budget_error, trace
+from experiments.phase2.audit_probes import check_session
 from experiments.phase2.brain import decision, verify_turn
 from experiments.phase2.robotwin_probe import digest
 
@@ -71,6 +72,24 @@ class Decisions(unittest.TestCase):
         self.items[0] = dict(type="text", text="review frame 0")
         with self.assertRaises(ValueError):
             self.verify()
+
+    def test_probe_marks_bad_model_json_without_accepting_a_report(self):
+        encoded = json.dumps(self.items, sort_keys=True, separators=(",", ":")).encode()
+        probe = dict(frame=1, content_sha256=hashlib.sha256(encoded).hexdigest(), final=True)
+        folder = self.root / "sample"
+        folder.mkdir()
+        for name, data in [("probe", probe), ("input-1", dict(content=self.items)), ("accepted-1", dict(accepted=True)),
+                           ("session", dict(model="G")), ("events-1", self.events)]:
+            (folder / (name + ".json")).write_text(json.dumps(data))
+        self.assertEqual(check_session(folder, self.root, "G", probe)[2]["op"], "invalid")
+        value = dict(frame=1, op="execute", instruction="lift")
+        self.events[2]["data"]["message"]["content"][0]["text"] = json.dumps(value)
+        (folder / "events-1.json").write_text(json.dumps(self.events))
+        (folder / "decision-1.json").write_text(json.dumps(value))
+        self.assertEqual(check_session(folder, self.root, "G", probe)[2]["op"], "invalid_terminal")
+        (folder / "report.json").write_text("{}")
+        with self.assertRaises(ValueError):
+            check_session(folder, self.root, "G", probe)
 
     def test_budget_refusal_requires_provider_error_without_a_decision(self):
         failure = dict(kind="error", error=dict(message='422: {"type":"budget_exceeded"}'))
