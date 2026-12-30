@@ -22,6 +22,22 @@ MANIFEST = "a70474d620a30229983b3508a977acd51973e678a619c23a1383aa6bc9a5c3af"
 HEARTBEAT_S = 15
 
 
+def gpu_layout(count):
+    """Keep room for the full XR prompt and one streamed layer on the input card."""
+    if count not in (1, 2, 3):
+        raise ValueError("expected one to three visible GPUs")
+    last = count - 1
+    mapping = {"model.visual": 0, "model.language_model.embed_tokens": 0,
+               "model.language_model.rotary_emb": 0, "model.language_model.norm": last, "lm_head": last}
+    # Accelerate stages CPU weights on card 0 for each forward pass.
+    layers = {1: [0] * 14 + ["cpu"] * 50,
+              2: [0] * 17 + ["cpu"] * 26 + [1] * 21,
+              3: [0] * 19 + [1] * 24 + [2] * 21}
+    for index, device in enumerate(layers[count]):
+        mapping[f"model.language_model.layers.{index}"] = device
+    return mapping
+
+
 def verify_checkpoint(root, metadata):
     files = {f["rfilename"]: [f["size"], f.get("lfs", {}).get("sha256", f["blobId"])]
              for f in metadata["siblings"] if f["rfilename"].endswith((".safetensors", ".json", ".jinja"))}
@@ -78,11 +94,15 @@ def generate(model, processor, request):
     messages, images = decode_messages(request["messages"])
     text = processor.apply_chat_template(messages, tools=request.get("tools"), tokenize=False,
                                          add_generation_prompt=True, enable_thinking=False)
-    inputs = processor(text=text, images=images, return_tensors="pt")
+    inputs = processor(text=text, images=images, return_tensors="pt").to(model.get_input_embeddings().weight.device)
     length = inputs.input_ids.shape[1]
     if length > 24576 or inputs.image_grid_thw.tolist() != [[1, 16, 20]] * 3:
         raise ValueError("unexpected probe context or image grid")
     torch.manual_seed(42)
+    cards = sorted({p.device.index for p in model.parameters() if p.is_cuda})
+    for device in cards:
+        torch.cuda.synchronize(device)
+        torch.cuda.reset_peak_memory_stats(device)
     start = time.monotonic()
     with torch.inference_mode():
         output = model.generate(**inputs, max_new_tokens=min(192, request["max_completion_tokens"]),
@@ -92,6 +112,7 @@ def generate(model, processor, request):
     stopped = tokens[-1].item() in (eos if isinstance(eos, list) else [eos])
     answer = processor.decode(tokens, skip_special_tokens=True, clean_up_tokenization_spaces=False)
     return dict(text=answer, finish="stop" if stopped else "length", elapsed_s=time.monotonic() - start,
+                peak_allocated_mib=[torch.cuda.max_memory_allocated(i) >> 20 for i in cards],
                 prompt_tokens=length, completion_tokens=len(tokens))
 
 
@@ -171,6 +192,7 @@ def main():
     parser.add_argument("--site", type=Path)
     parser.add_argument("--out", type=Path)
     parser.add_argument("--count", type=int, default=1, choices=range(1, 5))
+    parser.add_argument("--gpus", type=int, choices=(1, 2, 3), help="use this many visible idle 24 GiB GPUs")
     args = parser.parse_args()
     verify_checkpoint(args.checkpoint, read(args.manifest))
     print("Verified RUA-R1", REVISION, flush=True)
@@ -192,6 +214,15 @@ def main():
     import torch
     from transformers import AutoProcessor, Qwen3_5ForConditionalGeneration
 
+    if args.gpus:
+        if torch.cuda.device_count() != args.gpus or any(
+                torch.cuda.mem_get_info(i)[0] < (23000 << 20) for i in range(args.gpus)):
+            raise RuntimeError("check visible GPU count and at least 23000 MiB free on each")
+        from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+
+        if not callable(chunk_gated_delta_rule):
+            raise RuntimeError("missing Flash Linear Attention kernel")
+
     with HTTPServer(("127.0.0.1", url.port), Handler) as server:
         server.out = args.out
         server.authorization = "Bearer " + key
@@ -199,8 +230,12 @@ def main():
         server.failed = False
         server.timeout = 1
         server.processor = AutoProcessor.from_pretrained(args.checkpoint, local_files_only=True)
-        server.model = Qwen3_5ForConditionalGeneration.from_pretrained(
-            args.checkpoint, dtype=torch.bfloat16, local_files_only=True, attn_implementation="sdpa").eval()
+        server.model, info = Qwen3_5ForConditionalGeneration.from_pretrained(
+            args.checkpoint, dtype=torch.bfloat16, local_files_only=True, attn_implementation="sdpa",
+            device_map=gpu_layout(args.gpus) if args.gpus else None, output_loading_info=True)
+        if any(info.values()):
+            raise RuntimeError("checkpoint did not load cleanly")
+        server.model.eval()
         print("Ready for XR decision probes", flush=True)
         deadline = time.monotonic() + 1200 * args.count
         while server.count < args.count and time.monotonic() < deadline and not (args.out / "STOP").exists():

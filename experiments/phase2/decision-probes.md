@@ -48,7 +48,7 @@ XR 的本地模型声明中，空的 reasoningEfforts 映射导致会话拒收�
 
 使用 Hugging Face 模型 API 在上述 revision 的 `?blobs=true` 响应作为 MANIFEST。CHECKPOINT 包含该版本的全部 safetensors、JSON 和 Jinja 文件。服务启动前校验模型 ID、revision、26 项文件清单的固定摘要、文件大小以及各自的 LFS SHA-256 或 Git blob ID。只传这两个参数可离线核验文件后退出。
 
-本次服务使用 Python 3.11、PyTorch 2.10.0+cu128 和 Transformers 5.19.0，隐藏 GPU，使用 CPU BF16 和 SDPA。官方建议采样温度 0.6、top_p 0.90、top_k 20。单帧诊断每次独立设种子 42，关闭思考输出，最多生成 192 个 token，拒绝长度截断。保留 XR 发送的系统消息、工具和用户上下文。三路相机只接受 320 × 240 的内联 PNG。标题请求使用固定标题，不占决策数。服务通过 SSE 注释保持连接，不添加回答内容。
+服务使用 Python 3.11、PyTorch 2.10.0+cu128 和 Transformers 5.19.0。下面的 CPU 示例隐藏 GPU，使用 BF16 和 SDPA。官方建议采样温度 0.6、top_p 0.90、top_k 20。单帧诊断每次独立设种子 42，关闭思考输出，最多生成 192 个 token，拒绝长度截断。保留 XR 发送的系统消息、工具和用户上下文。三路相机只接受 320 × 240 的内联 PNG。标题请求使用固定标题，不占决策数。服务通过 SSE 注释保持连接，不添加回答内容。
 
 SITE 使用独立空设备 core，设置模型 ID 为 `RLinf/RUA-R1`，baseURL 指向本机空闲回环端口的 `/v1`。沿用该站点同目录私有 secrets.json 中的本地凭据。XR 模型请求和流空闲超时均为 600 秒。用新的工作目录启动服务，等到输出 `Ready for XR decision probes` 后再启动 core，以上文的四帧顺序依次执行。每份主请求独立计数，即使模型未输出合法 JSON 也保留记录。不要覆盖或补发同一份记录。
 
@@ -62,6 +62,16 @@ CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 OMP_NUM_THREADS=12 MKL_NUM_THREADS=12 \
 ```
 
 服务收到指定数量的主请求后退出。在 PROVIDER 下创建 STOP 可在请求之间终止等待。停止时另行关闭本次专用 core 并复核端口。服务仅适用于单轮诊断，不接收含多轮历史的闭环请求。
+
+使用 4090 时，在独立环境中另配 Accelerate 1.14.0、Triton 3.6.0、fla-core 和 flash-linear-attention 0.6.2。先核对所选卡没有计算进程，按 PCI 顺序设置 `CUDA_DEVICE_ORDER=PCI_BUS_ID`，将上例的 `CUDA_VISIBLE_DEVICES=""` 改为所选卡号，设置 `PYTORCH_ALLOC_CONF=expandable_segments:True`。加上 `--gpus N`，N 等于可见卡数。程序检查每卡剩余显存至少 23,000 MiB。GPU 模式同样使用 BF16，保留全部上下文和相同采样设置。
+
+| 卡数 | 64 个语言层的分配 | 运行条件 |
+|---|---|---|
+| 1 | 首卡 14 层，主存 50 层 | Accelerate 按需把主存权重调入首卡 |
+| 2 | 首卡 17 层，主存 26 层，末卡 21 层 | 保留首卡调入空间 |
+| 3 | 按可见顺序分别 19、24、21 层 | 语言层全部常驻显存 |
+
+三种配置均把视觉输入和词嵌入放在首卡，输出头放在末卡。预检使用 12 层语言模型副本，首帧 18,883 个 token，限制只生成 4 个 token。在三张卡上，PyTorch 参考实现的首卡额外分配峰值为 6,748 MiB，换用 Flash Linear Attention 后降至 3,804 MiB。单卡与主存之间的调入也跑通了 12 层。预检只验证内存与调用路径，不能用于判断完整模型的回答或时延。其他任务开始使用第二张候选卡后，双卡预检跳过。
 
 离线复核时，FROZEN 是未传站点时生成的输入目录，GPT、RUA 分别是两次回放的输出根目录。两个 OBJECTS 指向各自 core 的附件对象。按实际提交顺序将请求编号与样本名配对。
 

@@ -25,6 +25,18 @@ def picture(value):
 
 
 class Loopback(unittest.TestCase):
+    def test_visible_cards_and_cpu_offload(self):
+        for count, offloaded in [(1, 50), (2, 26), (3, 0)]:
+            layout = rua_local.gpu_layout(count)
+            self.assertEqual(layout["model.visual"], layout["model.language_model.embed_tokens"])
+            self.assertEqual(layout["model.language_model.norm"], layout["lm_head"])
+            self.assertEqual(layout["lm_head"], count - 1)
+            layers = [layout[f"model.language_model.layers.{i}"] for i in range(64)]
+            self.assertEqual(layers.count("cpu"), offloaded)
+            self.assertEqual(set(layers) - {"cpu"}, set(range(count)))
+        with self.assertRaises(ValueError):
+            rua_local.gpu_layout(4)
+
     def test_provider_must_receive_exact_task_and_ordered_images(self):
         prompt = dict(type="text", text="Inspect")
         views = [picture(i) for i in (1, 2, 3)]
