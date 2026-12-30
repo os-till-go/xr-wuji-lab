@@ -71,7 +71,7 @@ def write_json(path, data):
         json.dump(data, stream, allow_nan=False, indent=2)
 
 
-def execute_chunk(worker, actions, rows, stop, journal):
+def execute_chunk(worker, actions, rows, stop, journal, *, measure_left=False):
     """Use the native qpos/TOPP path, with a stop boundary before every row."""
     from experiments.phase2.pi05_policy import validate_actions
 
@@ -107,6 +107,8 @@ def execute_chunk(worker, actions, rows, stop, journal):
             env.take_action(action, action_type="qpos")
             after = worker.env_state()
             record = dict(action=action.tolist(), env=after, checks=checks, plan=getattr(env, "last_plan", None))
+            if measure_left:
+                record["left_open"] = worker.state("left")["arm"]["gripper"]
             journal.write(json.dumps(record, allow_nan=False) + "\n")
             journal.flush()
             if (after["steps"] != before["steps"] + 1 or not checks
@@ -137,13 +139,18 @@ def fixed_plan(spec, mode, chunks):
     return (prompt,) * count
 
 
-def run_policy(worker, spec, folder, args, reset):
+def run_policy(worker, spec, folder, args, reset, *, recovery=None):
     """Stream one decision at a time to the only process allowed to produce joint commands."""
     import select
     import subprocess
     from experiments.phase2.pi05_policy import SUBGOALS
 
-    baseline = json.loads((args.reset / "frame-0.json").read_text())
+    offset = 0
+    if recovery is not None:
+        offset, recovery_prompt = recovery
+        if args.brain_site or args.fixed_prompt or not recovery_prompt.strip() or offset * 32 != reset["env"]["steps"]:
+            raise ValueError("invalid recovery fork")
+    baseline = json.loads((args.reset / f"frame-{offset}.json").read_text())
     if any(reset[key] != baseline[key] for key in ("case", "native", "objects_xyz_wxyz", "rgb", "measured")):
         raise ValueError("independent reset mismatch")
     cmd = [os.environ["OPENPI_PYTHON"], "-m", "experiments.phase2.pi05_policy", "--pipe",
@@ -163,7 +170,9 @@ def run_policy(worker, spec, folder, args, reset):
         from experiments.phase2.brain import Brain
         brain = Brain(args.brain_site, folder)
     script = SUBGOALS[spec["case"]]
-    if args.fixed_prompt:
+    if recovery is not None:
+        script = (recovery_prompt,) * args.chunks
+    elif args.fixed_prompt:
         script = fixed_plan(spec, args.fixed_prompt, args.chunks)
         write_json(folder / "fixed.json", dict(case=spec["case"], mode=args.fixed_prompt,
                                                chunks=len(script), device=args.device,
@@ -175,9 +184,10 @@ def run_policy(worker, spec, folder, args, reset):
         cwd=Path(cases.__file__).resolve().parent, env=env,
     ) as process:
         try:
-            for index in range((args.chunks if brain else len(script)) + 1):
+            for turn in range((args.chunks if brain else len(script)) + 1):
+                index = offset + turn
                 state = worker.env_state()
-                final = state["done"] or index == (args.chunks if brain else len(script))
+                final = state["done"] or turn == (args.chunks if brain else len(script))
                 if stopped():
                     break
                 if brain:
@@ -189,7 +199,7 @@ def run_policy(worker, spec, folder, args, reset):
                 elif final:
                     break
                 else:
-                    prompt = script[index]
+                    prompt = script[turn]
                 if stopped():
                     break
                 frame = folder / f"frame-{index}.npz"
@@ -205,7 +215,11 @@ def run_policy(worker, spec, folder, args, reset):
                 if (previous and previous["instruction"] != prompt
                         and reply["token_sha256"] == previous["token_sha256"]):
                     raise ValueError("token sequence unchanged after instruction update")
-                execute_chunk(worker, reply["actions"], args.rows, stopped, journal)
+                if recovery is None:
+                    execute_chunk(worker, reply["actions"], args.rows, stopped, journal)
+                else:
+                    from experiments.phase2.pi05_policy import verified_actions
+                    execute_chunk(worker, verified_actions(reply), args.rows, stopped, journal, measure_left=True)
                 updated = capture(worker, spec, folder, index + 1)
                 previous = dict(instruction=prompt, token_sha256=reply["token_sha256"],
                                 executed_rows=updated["env"]["steps"] - state["steps"],

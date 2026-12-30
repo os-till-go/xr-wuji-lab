@@ -16,6 +16,7 @@ import cases
 from experiments.phase2 import decision_probe
 from experiments.phase2 import paired_replay as pair
 from experiments.phase2 import pi05_policy as policy
+from experiments.phase2 import recovery
 from experiments.phase2 import replay_motion
 from experiments.phase2 import robotwin_probe as probe
 from experiments.phase2 import review_run as review
@@ -200,6 +201,53 @@ class FixedRuns(unittest.TestCase):
             child.stdin, child.stdout, child.returncode = io.StringIO(), stream, 0
             probe.run_policy(worker, self.spec, folder, args, reset)
         return folder
+
+    def test_reobserve_from_miss_and_reject_drift(self):
+        source = self.simulate("task", 15)
+        folder = self.root / "recovery"
+        folder.mkdir()
+        worker = Worker(self.spec)
+        fork = recovery.restore_miss(worker, source, folder, lambda: False)
+        self.assertEqual(worker.rows, 448)
+        args = SimpleNamespace(fixed_prompt=None, chunks=6, brain_site=None, rows=32,
+                               reset=source, checkpoint="unused", device="cpu")
+        prompt = recovery.PROMPTS["recover"]
+        replies = [dict(pair.read(source / "reply-14.json"), frame=f"frame-{i}.npz",
+                        prompt=prompt, seed=42 + i) for i in range(14, 20)]
+        probe.write_json(self.root / "recover-56.json", replies[0])
+        with patch.dict(os.environ, OPENPI_PYTHON="unused"), patch("select.select", return_value=([1], [], [])), \
+                patch("subprocess.Popen") as start, patch("time.sleep"):
+            child = start.return_value.__enter__.return_value
+            child.stdin, child.returncode = io.StringIO(), 0
+            child.stdout = io.StringIO("".join(json.dumps(r) + "\n" for r in replies))
+            with self.assertRaisesRegex(ValueError, "invalid recovery"):
+                probe.run_policy(worker, self.spec, folder, args, fork, recovery=(13, prompt))
+            start.assert_not_called()
+            probe.run_policy(worker, self.spec, folder, args, fork, recovery=(14, prompt))
+
+        def audit():
+            return recovery.audit(folder, source, "recover", self.root)
+
+        report = audit()
+        self.assertEqual([c["row"] for c in report["chunks"]], list(range(480, 641, 32)))
+        self.assertEqual(report["first_half_open"], 449)
+        self.assertIsNone(report["first_wide_open"])
+        log = folder / "actions.jsonl"
+        rows = log.read_text().splitlines()
+        self.assertEqual(len(rows), 192)
+        for path, bad in [
+            (folder / "request-15.json", json.dumps(dict(pair.read(folder / "request-15.json"), frame="frame-14.npz"))),
+            (self.root / "recover-56.json", json.dumps(dict(replies[0], token_sha256="drift"))),
+            (log, "\n".join(rows[:-1] + [json.dumps(dict(json.loads(rows[-1]), left_open=0.9))])),
+            (log, "\n".join(rows + rows[:1])),
+            (folder / "prefix.jsonl", "{}\n"),
+            (folder / "STOP", '{"cause": "deadline"}'),
+        ]:
+            original = path.read_bytes()
+            path.write_text(bad)
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                audit()
+            path.write_bytes(original)
 
     def test_original_task_replanned_until_early_success(self):
         folder = self.simulate("task", 3, succeeds=True)

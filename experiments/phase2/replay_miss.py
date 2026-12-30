@@ -41,14 +41,14 @@ def load_pair(source, objects, predictions, gpt, rua, gpt_objects, rua_objects, 
     return replies
 
 
-def branch(worker, source, folder, reply, stopped):
+def restore_miss(worker, source, folder, stopped):
     if worker.args["embodiment"] != ["aloha-agilex"]:
         raise ValueError("expected Aloha-AgileX")
     spec = cases.select("B01")
     worker.env.set_instruction(spec["instruction"])
     frame = probe.capture(worker, spec, folder, 0)
     pairs.verify_frame(read(source / "frame-0.json"), frame)
-    journal = folder / "actions.jsonl"
+    journal = folder / "prefix.jsonl"
     with journal.open("x") as stream, (source / "actions.jsonl").open() as original:
         for i in range(FORK):
             probe.execute_chunk(worker, read(source / f"reply-{i}.json")["actions"], 32, stopped, stream)
@@ -60,11 +60,18 @@ def branch(worker, source, folder, reply, stopped):
             for line in recorded:
                 if json.loads(line) != json.loads(next(original)):
                     raise ValueError("prefix plan or physics trace changed")
-        start = frame
+    return frame
+
+
+def branch(worker, source, folder, reply, stopped):
+    start = restore_miss(worker, source, folder, stopped)
+    journal = folder / "actions.jsonl"
+    (folder / "prefix.jsonl").rename(journal)
+    with journal.open("a") as stream:
         probe.execute_chunk(worker, reply["actions"], 32, stopped, stream)
         if stopped():
             raise InterruptedError("stopped in branch")
-        end = probe.capture(worker, spec, folder, FORK + 1)
+        end = probe.capture(worker, cases.select("B01"), folder, FORK + 1)
     rows = [json.loads(line) for line in journal.read_text().splitlines()]
     audit_loop.trace(rows[448:], start["env"], end["env"], reply)
     return dict(distances=pairs.distances(end), env=end["env"])

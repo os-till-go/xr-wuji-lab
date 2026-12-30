@@ -180,6 +180,16 @@ class NativeActions(unittest.TestCase):
         probe.execute_chunk(self, self.actions, 32, stop, self.journal)
         self.assertIs(self.env.scene, self.scene)
 
+    def test_measure_after_each_action_without_changing_command(self):
+        def state(side):
+            self.assertEqual(side, "left")
+            return {"arm": {"gripper": self.rows / 10}}
+        self.state = state
+        probe.execute_chunk(self, self.actions, 3, lambda: False, self.journal, measure_left=True)
+        rows = [json.loads(s) for s in self.journal.getvalue().splitlines()]
+        self.assertEqual([r["left_open"] for r in rows], [0.1, 0.2, 0.3])
+        self.assertEqual([r["action"][6] for r in rows], [1.] * 3)
+
     def test_stop_between_rows(self):
         self.run_probe(lambda: self.rows >= 2)
         self.assertEqual((self.rows, self.steps), (2, 6))

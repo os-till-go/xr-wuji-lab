@@ -7,11 +7,53 @@ from unittest.mock import patch
 
 import numpy as np
 
-from experiments.phase2 import reopen_probe, replay_miss
+from experiments.phase2 import recovery, recovery_controls, reopen_probe, replay_miss
 from experiments.phase2.robotwin_probe import digest, write_json
 
 
 class Fork(unittest.TestCase):
+    def test_require_original_miss(self):
+        with TemporaryDirectory() as tmp, patch.object(recovery.audit_loop, "audit",
+                return_value=dict(case="B01", rows=480)) as audit:
+            source = Path(tmp)
+            for steps, opening, done in [(448, 0., False), (480, 0., False), (448, 0.5, False), (448, 0., True)]:
+                path = source / "frame-14.json"
+                path.write_text(json.dumps(dict(env=dict(steps=steps, done=done),
+                                                measured=dict(left=dict(gripper=opening)))))
+                if steps == 448 and not opening and not done:
+                    recovery.validate_source(source, source)
+                    audit.assert_called_once_with(source, source, 38, interrupted=True)
+                else:
+                    with self.assertRaisesRegex(ValueError, "frozen"):
+                        recovery.validate_source(source, source)
+
+    def test_fixed_frame_controls_verify_input_and_repeat(self):
+        actions = np.zeros((32, 14))
+        images = {"head": "same"}
+
+        def infer(_, frame, prompt, seed):
+            return dict(frame=frame.name, device="cpu", prompt=prompt, seed=seed, images=images,
+                        token_sha256=prompt, actions=actions.tolist(), action_sha256=digest(actions))
+
+        with TemporaryDirectory() as tmp:
+            source = Path(tmp)
+            frame = source / "frame-14.npz"
+            write_json(source / "reply-14.json", dict(images=images))
+            for seed in (56, 57, 58):
+                write_json(source / f"open-{seed}.json", infer(None, frame, recovery.PROMPTS["open"], seed))
+            for i, change in enumerate([{}, dict(images={}), dict(token_sha256="drift"), dict(seed=57)]):
+                out = source / str(i)
+                out.mkdir()
+                with patch.object(recovery.pi05_policy, "infer",
+                                  side_effect=lambda *args: dict(infer(*args), **change)) as predict:
+                    if not change:
+                        result = recovery_controls.compare(None, source, source, out)
+                        self.assertEqual(predict.call_count, 9)
+                        self.assertEqual([r["seed"] for r in result["rows"]], [56, 57, 58])
+                    else:
+                        with self.assertRaises(ValueError):
+                            recovery_controls.compare(None, source, source, out)
+
     def test_reopen_measures_left_not_right_and_preserves_raw_range(self):
         values = np.zeros((32, 14))
         values[:, 13] = 3.
