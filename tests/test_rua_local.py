@@ -14,7 +14,7 @@ from unittest.mock import patch
 from PIL import Image
 
 from experiments.phase2 import context_policy, rua_context, rua_local
-from experiments.phase2.audit_probes import check_request
+from experiments.phase2.audit_probes import check_preset, check_request
 
 
 def picture(value):
@@ -25,6 +25,22 @@ def picture(value):
 
 
 class Loopback(unittest.TestCase):
+    def test_tool_free_preset_must_match_both_sessions_and_raw_request(self):
+        patch_rows = rua_local.read(Path(rua_local.__file__).with_name("decision-preset.json"))
+        self.assertEqual(patch_rows[0], dict(id="tool-working-directory", disabled=True))
+        row, = patch_rows[1]["insert"]
+        persona, = row["config"]["plugins"]
+        self.assertTrue(persona["config"]["complete"])
+        self.assertFalse(persona["config"]["includeRuntimeContext"])
+        meta = dict(preset=row["config"]["id"])
+        req = dict(messages=[dict(role="system", content=persona["config"]["prefix"])])
+        self.assertEqual(check_preset(meta, meta, req), "lab-decision")
+        for other, request in [({}, req), (meta, dict(req, tools=["skill"])),
+                               (meta, dict(messages=[dict(role="system", content="other")]))]:
+            with self.assertRaises(ValueError):
+                check_preset(meta, other, request)
+        self.assertEqual(check_preset({}, {}, {}), "xr-brain")
+
     def test_offline_json_block_is_not_a_live_decision(self):
         probe = dict(frame=8, final=False)
         value = dict(frame=8, op="execute", instruction="Inspect the can.")

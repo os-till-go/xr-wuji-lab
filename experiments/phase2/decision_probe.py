@@ -42,11 +42,11 @@ def prepare(source, index, out, *, objects=None, chunks=None, interrupted=False)
     return spec, previous, items, record
 
 
-def run(source, index, out, *, site=None, **audit_options):
+def run(source, index, out, *, site=None, preset="xr-brain", **audit_options):
     spec, previous, items, record = prepare(source, index, out, **audit_options)
     if not site:
         return record
-    session = brain.Brain(site, out)
+    session = brain.Brain(site, out, preset=preset)
     start = time.monotonic()
 
     def stopped():
@@ -69,7 +69,8 @@ if __name__ == "__main__":
     parser.add_argument("--chunks", type=int)
     parser.add_argument("--budget-interruption", action="store_true")
     parser.add_argument("--brain-site", type=Path, help="submit once to this isolated XR core")
+    parser.add_argument("--preset", choices=("xr-brain", "lab-decision"), default="xr-brain")
     args = parser.parse_args()
-    result = run(args.run, args.frame, args.out, site=args.brain_site, objects=args.objects,
+    result = run(args.run, args.frame, args.out, site=args.brain_site, preset=args.preset, objects=args.objects,
                  chunks=args.chunks, interrupted=args.budget_interruption)
     print(json.dumps(result))

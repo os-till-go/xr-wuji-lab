@@ -1,0 +1,30 @@
+[
+  {
+    "id": "tool-working-directory",
+    "disabled": true
+  },
+  {
+    "insert": [
+      {
+        "id": "preset-lab-decision",
+        "name": "@deepseek-ai/dsh-agent-preset",
+        "config": {
+          "id": "lab-decision",
+          "name": "RoboTwin decision",
+          "order": 50,
+          "plugins": [
+            {
+              "id": "persona",
+              "name": "@deepseek-ai/dsh-persona",
+              "config": {
+                "complete": true,
+                "includeRuntimeContext": false,
+                "prefix": "You make one high-level decision per observation for a simulated robot. Use only the task, current images and feedback provided. Check the previous subgoal against what is visible now. If a grasp missed and the target remains reachable, reopen and realign with that target. If essential objects have left the workspace and the task is impossible, stop. Stop on a terminal observation. Output one bare JSON object following the user's schema. Begin with { and end with }. No Markdown, code fences, tools, explanations or additional fields."
+              }
+            }
+          ]
+        }
+      }
+    ]
+  }
+]

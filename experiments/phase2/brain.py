@@ -105,7 +105,9 @@ def verify_turn(events, items, model, objects):
 
 
 class Brain:
-    def __init__(self, site, folder):
+    def __init__(self, site, folder, *, preset="xr-brain"):
+        if preset not in ("xr-brain", "lab-decision"):
+            raise ValueError("unknown decision preset")
         sys.path.insert(0, str(Path(cases.__file__).resolve().parent / "vendor/xr-harness/deploy"))
         import stack
 
@@ -126,8 +128,8 @@ class Brain:
             raise RuntimeError("no private Brain launch")
         with self.opener.open(self.url + "/?token=" + token, timeout=10) as response:
             response.read()
-        self.sid = self.api("session/create", request=dict(agentPreset="xr-brain"))["sessionId"]
-        write_json(folder / "session.json", dict(session=self.sid, model=self.model))
+        self.sid = self.api("session/create", request=dict(agentPreset=preset))["sessionId"]
+        write_json(folder / "session.json", dict(session=self.sid, model=self.model, preset=preset))
         self.api("commands/execute", agentId=self.sid, line="/permission read-only", submittedAttachments=[])
         for _ in range(20):
             presets = [e["data"]["preset"] for e in self.events() if e["type"] == "permission/preset"]

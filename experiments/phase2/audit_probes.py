@@ -10,6 +10,21 @@ from experiments.phase2.paired_replay import read
 GPT = "aws/gpt-6.2-astra"
 
 
+def check_preset(gpt_meta, rua_meta, request):
+    preset = gpt_meta.get("preset", "xr-brain")
+    if preset not in ("xr-brain", "lab-decision") or rua_meta.get("preset", "xr-brain") != preset:
+        raise ValueError("different or unsupported decision presets")
+    if preset == "lab-decision":
+        patch = read(Path(__file__).with_name("decision-preset.json"))
+        persona, = patch[-1]["insert"][0]["config"]["plugins"]
+        system = dict(role="system", content=persona["config"]["prefix"])
+        if (request.get("tools") or request["messages"][0] != system
+                or any(m["role"] != "user" for m in request["messages"][1:])
+                or "xr-robotwin" in str(request["messages"])):
+            raise ValueError("unexpected tool or context on the decision-only route")
+    return preset
+
+
 def check_request(request, items):
     if request["model"] != rua_local.MODEL or request["stream"] is not True:
         raise ValueError("unexpected provider request")
@@ -59,11 +74,12 @@ def compare(probe, gpt, gpt_objects, rua, rua_objects, provider, index):
     if g_items != r_items:
         raise ValueError("different submissions")
     request = read(provider / f"request-{index}.json")
+    preset = check_preset(read(gpt / "session.json"), read(rua / "session.json"), request)
     check_request(request, r_items)
     reply = read(provider / f"reply-{index}.json")
     if reply["finish"] != "stop" or reply["text"] != text:
         raise ValueError("truncated or altered model answer")
-    return dict(probe, gpt=g, rua=r, tools=len(request["tools"]), generation_s=reply["elapsed_s"],
+    return dict(probe, gpt=g, rua=r, preset=preset, tools=len(request.get("tools", [])), generation_s=reply["elapsed_s"],
                 prompt_tokens=reply["prompt_tokens"], completion_tokens=reply["completion_tokens"])
 
 
