@@ -15,6 +15,7 @@ import numpy as np
 import cases
 from experiments.phase2 import paired_replay as pair
 from experiments.phase2 import pi05_policy as policy
+from experiments.phase2 import replay_motion
 from experiments.phase2 import robotwin_probe as probe
 from experiments.phase2 import review_run as review
 
@@ -27,10 +28,11 @@ class Worker:
         self.position = 0.
         self.closed = False
         self.stop = stop
-        self.env = SimpleNamespace(scene=SimpleNamespace(step=lambda: None), check_success=lambda: False,
+        self.env = SimpleNamespace(scene=SimpleNamespace(step=lambda: None, get_contacts=lambda: []),
+                                   check_success=lambda: False,
                                    take_action=self.take_action, set_instruction=lambda text: None)
         for name in probe.OBJECTS[spec["case"]]:
-            setattr(self.env, name, SimpleNamespace(get_pose=lambda: SimpleNamespace(p=[0., 0., 0.],
+            setattr(self.env, name, SimpleNamespace(get_pose=lambda: SimpleNamespace(p=np.zeros(3),
                                                                                    q=[1., 0., 0., 0.])))
 
     def close(self):
@@ -49,6 +51,7 @@ class Worker:
 
     def take_action(self, action, action_type):
         self.rows += 1
+        self.env.take_action_cnt = self.rows
         self.position = float(action[0])
         self.env.scene.step()
         self.env.check_success()
@@ -205,6 +208,28 @@ class FixedRuns(unittest.TestCase):
         self.assertEqual([row["instruction"] for row in data["timeline"][1:]],
                          [self.spec["instruction"]] * 2)
         self.assertFalse((folder / "request-2.json").exists())
+
+    def test_motion_replay_only_exports_verified_block(self):
+        source = self.simulate("task")
+        out = self.root / "motion"
+        out.mkdir()
+        worker = Worker(self.spec)
+        judge = worker.env.check_success
+        replay_motion.replay(worker, self.spec, source, out, 2)
+        self.assertIs(worker.env.check_success, judge)
+        samples = pair.read(out / "motion.json")
+        self.assertEqual([s["step"] for s in samples], list(range(33, 65)))
+        self.assertEqual(samples[-1]["row"], 64)
+        self.assertEqual(samples[-1]["xyz_m"]["block3"], [0., 0., 0.])
+        drift = self.root / "drift"
+        drift.mkdir()
+        path = source / "frame-2.json"
+        frame = pair.read(path)
+        frame["rgb"]["head"] = "changed"
+        path.write_text(json.dumps(frame))
+        with self.assertRaisesRegex(ValueError, "replay drift"):
+            replay_motion.replay(Worker(self.spec), self.spec, source, drift, 2)
+        self.assertFalse((drift / "motion.json").exists())
 
     def test_caps_and_exclusion(self):
         for case, n in (("B01", 38), ("C01", 25)):
