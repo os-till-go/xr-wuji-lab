@@ -82,3 +82,19 @@ audit_sample done 3
 ### 长请求传输检查
 
 用官方分片加载视觉编码器和前四个语言层，完整初始输入在 12 个 CPU 线程下的四层预填充用时 24.65 秒。考虑到全模型有 64 层，另用固定应答延迟 345 秒做传输测试。XR 单次受理，345.72 秒后取得固定应答，独立 core 正常释放。该项只验证等待期间的 SSE 连接，未运行全模型。两端各 157 项测试通过。
+
+### 下层策略对照
+
+在四组同帧决策记录齐全后，用[原生 π0.5 环境](robotwin-pi05.md#复现步骤)运行下列命令。PI_CHECKPOINT 是 RoboTwin 的 π0.5 权重目录。POLICY_OUT 指向未创建的新目录。该脚本已通过本机单测，尚待实验机实测。
+
+```bash
+umask 077
+CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 JAX_PLATFORMS=cpu \
+    OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1 PYTHONPATH="${OPENPI_OVERLAY:-}" \
+    "$OPENPI_PYTHON" -m experiments.phase2.policy_probes \
+    --checkpoint "$PI_CHECKPOINT" --out "$POLICY_OUT" --frozen "$FROZEN" \
+    --gpt "$GPT" --gpt-objects "$GPT_OBJECTS" --rua "$RUA" --rua-objects "$RUA_OBJECTS" \
+    --provider "$PROVIDER"
+```
+
+每帧先复核两份会话与模型端回执。仅当两边都要求执行、帧未终止且原始状态与三图文件一致时，才按 GPT、RUA、GPT 的顺序预测。三次用同一观测，固定噪声种子为 42 加帧号。检查编码后的图像、指令 token、动作摘要和重复预测，分别报告关节最大差值（弧度）和夹爪最大差值。跳过的帧保留双方决定，prediction 为空。整个过程不下发动作，无法据此判定抓取效果。

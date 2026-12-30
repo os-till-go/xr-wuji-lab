@@ -11,6 +11,7 @@ import numpy as np
 
 import cases
 from experiments.phase2 import pi05_policy as policy
+from experiments.phase2 import policy_probes
 from experiments.phase2 import robotwin_probe as probe
 
 
@@ -70,6 +71,23 @@ class Inputs(unittest.TestCase):
 
 
 class Replay(unittest.TestCase):
+    def test_verified_instruction_pair_and_repeat(self):
+        def result(prompt, value):
+            actions = np.full((32, 14), value, dtype=float)
+            return dict(frame="frame-8.npz", prompt=prompt, seed=50, images={"high": "image"},
+                        actions=actions.tolist(), action_sha256=probe.digest(actions), token_sha256=prompt)
+
+        for drift in (False, True):
+            answers = [result("a", 0), result("b", 1), result("a", float(drift))]
+            with TemporaryDirectory() as tmp, patch.object(policy, "infer", side_effect=answers):
+                args = (None, Path("frame-8.npz"), 50, "a", "b", Path(tmp))
+                if drift:
+                    with self.assertRaisesRegex(ValueError, "drifted"):
+                        policy_probes.predict(*args)
+                else:
+                    self.assertEqual(policy_probes.predict(*args), dict(same_prompt=False, same_tokens=False,
+                                     repeat_max=0., joint_max_rad=1., gripper_max=1.))
+
     def test_keep_joint_and_gripper_units_separate(self):
         a = np.zeros((32, 14))
         b = a.copy()
