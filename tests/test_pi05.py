@@ -71,6 +71,38 @@ class Inputs(unittest.TestCase):
 
 
 class Replay(unittest.TestCase):
+    def test_predict_only_when_both_nonterminal_decisions_execute(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            argv = ["policy_probes"]
+            for opt in ("frozen", "gpt", "gpt-objects", "rua", "rua-objects", "provider", "checkpoint", "out"):
+                argv.extend(["--" + opt, str(root / opt)])
+            reports = []
+            labels = ("start", "miss", "stuck", "done")
+            for label, index, op in zip(labels, (0, 14, 8, 8), ("execute", "invalid", "stop", "stop")):
+                folder = root / "frozen" / label
+                folder.mkdir(parents=True)
+                frame = dict(frame=index, final=label == "done")
+                probe.write_json(folder / "probe.json", frame)
+                reports.append(dict(frame, gpt=dict(op="stop" if frame["final"] else "execute"), rua=dict(op=op)))
+            for name in ("frozen", "gpt", "rua"):
+                folder = root / name / "start"
+                folder.mkdir(parents=True, exist_ok=True)
+                for suffix in ("npz", "json"):
+                    (folder / ("frame-0." + suffix)).write_bytes(b"fixture")
+                if name != "frozen":
+                    probe.write_json(folder / "decision-0.json", dict(instruction=name))
+            with patch("sys.argv", argv), patch("builtins.print"), \
+                    patch.object(policy_probes.audit_probes, "compare", side_effect=reports), \
+                    patch.object(policy, "load", return_value="cpu-fixture"), \
+                    patch.object(policy_probes, "predict", return_value={"repeat_max": 0}) as predict:
+                policy_probes.main()
+            predict.assert_called_once_with("cpu-fixture", root / "frozen/start/frame-0.npz", 42,
+                                            "gpt", "rua", root / "out/start")
+            for label in labels[1:]:
+                summary = json.loads((root / "out" / label / "summary.json").read_text())
+                self.assertIsNone(summary["prediction"])
+
     def test_verified_instruction_pair_and_repeat(self):
         def result(prompt, value):
             actions = np.full((32, 14), value, dtype=float)
