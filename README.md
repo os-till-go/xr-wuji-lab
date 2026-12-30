@@ -10,7 +10,7 @@
 
 **[Phase 2 · 四组模型对照](experiments/phase2/README.md)**　在相同初态下交叉比较 GPT / RUA-R1 决策与 π0.5 / Ora 执行。GPT → π0.5 在 B01 三色排序和 C01 双罐入盒开发局中均自主达标。B01 的旧中断记录单独保留。四组正式样本为 0，首批计划为 B01、C01 共 8 局。[闭环结果与审计](experiments/phase2/brain-loop.md)
 
-**[无工具决策与抓空回放](experiments/phase2/tool-free.md)**　GPT 与 RUA-R1 各 4/4 次返回合规 JSON。物体离桌后只有 GPT 停止。B01 抓空后两条指令分别推进 32 行，左夹爪均未重新张开。
+**[无工具决策与抓空回放](experiments/phase2/tool-free.md)**　GPT 与 RUA-R1 各 4/4 次返回合规 JSON。物体离桌后只有 GPT 停止。B01 抓空后两条指令分别推进 32 行，左夹爪均未重新张开。[三种指令的抓空与放置对照](experiments/phase2/recovery.md)
 
 **[语言选物与纯策略对照](experiments/phase2/language-controls.md)**　纯 π0.5 在 B01 第 457 行达标，C01 跑满 800 行未达标。冻结动作回放复现了双罐和盒子在第 207 行突移。两项各一个初态，已完成起始选物与途中改令对照。
 

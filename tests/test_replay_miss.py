@@ -12,6 +12,24 @@ from experiments.phase2.robotwin_probe import digest, write_json
 
 
 class Fork(unittest.TestCase):
+    def test_success_control_checks_task_and_original_prediction(self):
+        with TemporaryDirectory() as tmp, patch.object(recovery_controls, "audit_fixed") as audit:
+            source = Path(tmp)
+            write_json(source / "frame-14.json", dict(env=dict(steps=448, done=False)))
+            audit.return_value = dict(case="B01", mode="task", rows=457, success=True)
+            recovery_controls.validate_success(source)
+            audit.return_value["success"] = False
+            with self.assertRaisesRegex(ValueError, "task success"):
+                recovery_controls.validate_success(source)
+            actions = np.zeros((32, 14))
+            ref = dict(frame="frame-14.npz", device="cpu", prompt=recovery.PROMPTS["task"],
+                       seed=56, images={"head": "same"}, token_sha256="original",
+                       actions=actions.tolist(), action_sha256=digest(actions))
+            write_json(source / "reply-14.json", ref)
+            with patch.object(recovery.pi05_policy, "infer", return_value=dict(ref, token_sha256="drift")):
+                with self.assertRaisesRegex(ValueError, "prediction drift"):
+                    recovery_controls.compare(None, source, None, source)
+
     def test_require_original_miss(self):
         with TemporaryDirectory() as tmp, patch.object(recovery.audit_loop, "audit",
                 return_value=dict(case="B01", rows=480)) as audit:
