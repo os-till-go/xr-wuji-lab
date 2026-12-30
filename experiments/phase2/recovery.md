@@ -68,7 +68,19 @@ for mode in recover open task; do
 done
 ```
 
-只读复核已完成的分支时去掉 `--sim-write` 和 `--checkpoint "$PI_CHECKPOINT"`，程序将重新计算汇总并与 `recovery.json` 比对。两端各通过 171 项测试。
+只读复核已完成的分支时去掉 `--sim-write` 和 `--checkpoint "$PI_CHECKPOINT"`，程序将重新计算汇总并与 `recovery.json` 比对。
+
+### 共享实验机的空卡等待
+
+已生成 `controls` 后，可用下列命令代替上面的手动循环。同一目录只用一种启动方式。示例允许在未来四小时内启动下一支，已启动的分支仍按自身步数和时间限制结束。
+
+```bash
+export LONG_B OBJECTS PI_CHECKPOINT OUT ROBOTWIN_ROOT ROBOTWIN_PYTHON OPENPI_PYTHON
+export START_BEFORE=$(( $(date +%s) + 4 * 3600 ))
+bash experiments/phase2/wait_recovery.sh --sim-write
+```
+
+脚本用 `flock` 防止同一目录的等待程序并发启动。每 45 秒检查一次，候选卡须间隔 10 秒两次均无计算进程，且剩余显存超过 22,000 MiB。检查无法替代共享服务器的资源预约。只启动一个低优先级分支。见到已有日志或目录时，仅对完整结果做只读复核，证据不全即退出。向 `$OUT/STOP` 写入标记可阻止下一支启动，在途分支单独检查各自的 STOP。三支均复核通过后生成并复验 `motion.sha256`。本机及实验机各通过 173 项测试，等待逻辑用模拟的 GPU 查询与仿真进程验证。
 
 两组各九份预测和一份汇总已通过 SHA-256 复验。私有清单摘要如下。
 
