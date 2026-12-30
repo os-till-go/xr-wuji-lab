@@ -31,6 +31,14 @@ def predict(policy, frame, seed, first, second, out):
                 joint_max_rad=delta["joint_max_rad"], gripper_max=delta["gripper_max"])
 
 
+def check_frame(frozen, gpt, rua, i):
+    for suffix in ("json", "npz"):
+        name = f"frame-{i}.{suffix}"
+        original = (frozen / name).read_bytes()
+        if any((folder / name).read_bytes() != original for folder in (gpt, rua)):
+            raise ValueError("different frozen policy inputs")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("frozen", "gpt", "gpt-objects", "rua", "rua-objects", "provider", "checkpoint", "out"):
@@ -47,11 +55,7 @@ def main():
         report["prediction"] = None
         if not probe["final"] and report["gpt"]["op"] == report["rua"]["op"] == "execute":
             i = probe["frame"]
-            for suffix in ("json", "npz"):
-                name = f"frame-{i}.{suffix}"
-                original = (frozen / name).read_bytes()
-                if any((folder / name).read_bytes() != original for folder in (gpt, rua)):
-                    raise ValueError("different frozen policy inputs")
+            check_frame(frozen, gpt, rua, i)
             first, second = (read(folder / f"decision-{i}.json")["instruction"] for folder in (gpt, rua))
             if policy is None:
                 policy = pi05_policy.load(args.checkpoint.resolve(), "cpu")

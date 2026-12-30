@@ -185,6 +185,29 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(b"data: [DONE]\n\n")
 
 
+def load_model(checkpoint, gpus):
+    import torch
+    from transformers import AutoProcessor, Qwen3_5ForConditionalGeneration
+
+    if gpus:
+        if torch.cuda.device_count() != gpus or any(
+                torch.cuda.mem_get_info(i)[0] < (23000 << 20) for i in range(gpus)):
+            raise RuntimeError("check visible GPU count and at least 23000 MiB free on each")
+        from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+
+        if not callable(chunk_gated_delta_rule):
+            raise RuntimeError("missing Flash Linear Attention kernel")
+
+    processor = AutoProcessor.from_pretrained(checkpoint, local_files_only=True)
+    model, info = Qwen3_5ForConditionalGeneration.from_pretrained(
+        checkpoint, dtype=torch.bfloat16, local_files_only=True, attn_implementation="sdpa",
+        device_map=gpu_layout(gpus) if gpus else None, output_loading_info=True)
+    if any(info.values()):
+        raise RuntimeError("checkpoint did not load cleanly")
+    model.eval()
+    return model, processor
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True)
@@ -211,31 +234,13 @@ def main():
         raise ValueError("missing local site credential")
     args.out.mkdir(mode=0o700, parents=True, exist_ok=False)
 
-    import torch
-    from transformers import AutoProcessor, Qwen3_5ForConditionalGeneration
-
-    if args.gpus:
-        if torch.cuda.device_count() != args.gpus or any(
-                torch.cuda.mem_get_info(i)[0] < (23000 << 20) for i in range(args.gpus)):
-            raise RuntimeError("check visible GPU count and at least 23000 MiB free on each")
-        from fla.ops.gated_delta_rule import chunk_gated_delta_rule
-
-        if not callable(chunk_gated_delta_rule):
-            raise RuntimeError("missing Flash Linear Attention kernel")
-
     with HTTPServer(("127.0.0.1", url.port), Handler) as server:
         server.out = args.out
         server.authorization = "Bearer " + key
         server.count = 0
         server.failed = False
         server.timeout = 1
-        server.processor = AutoProcessor.from_pretrained(args.checkpoint, local_files_only=True)
-        server.model, info = Qwen3_5ForConditionalGeneration.from_pretrained(
-            args.checkpoint, dtype=torch.bfloat16, local_files_only=True, attn_implementation="sdpa",
-            device_map=gpu_layout(args.gpus) if args.gpus else None, output_loading_info=True)
-        if any(info.values()):
-            raise RuntimeError("checkpoint did not load cleanly")
-        server.model.eval()
+        server.model, server.processor = load_model(args.checkpoint, args.gpus)
         print("Ready for XR decision probes", flush=True)
         deadline = time.monotonic() + 1200 * args.count
         while server.count < args.count and time.monotonic() < deadline and not (args.out / "STOP").exists():

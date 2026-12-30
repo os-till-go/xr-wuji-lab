@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from PIL import Image
 
-from experiments.phase2 import rua_local
+from experiments.phase2 import context_policy, rua_context, rua_local
 from experiments.phase2.audit_probes import check_request
 
 
@@ -25,6 +25,46 @@ def picture(value):
 
 
 class Loopback(unittest.TestCase):
+    def test_offline_json_block_is_not_a_live_decision(self):
+        probe = dict(frame=8, final=False)
+        value = dict(frame=8, op="execute", instruction="Inspect the can.")
+        block = "```json\n" + json.dumps(value) + "\n```"
+        reply = dict(text=block, finish="stop")
+        self.assertEqual(rua_context.classify(reply, probe), "invalid")
+        self.assertEqual(context_policy.inspect_reply(reply, probe), ("json_block", value))
+        for text in [block + "extra", block + "\n" + block, "<tool_call>" + block,
+                     block.replace("8", "7"), block.replace("```json", "```python")]:
+            self.assertIsNone(context_policy.inspect_reply(dict(reply, text=text), probe)[1])
+        self.assertIsNone(context_policy.inspect_reply(dict(reply, finish="length"), probe)[1])
+        self.assertIsNone(context_policy.inspect_reply(reply, dict(probe, final=True))[1])
+
+    def test_context_controls_change_only_declared_fields(self):
+        prompt = dict(type="text", text="Inspect")
+        views = [picture(i) for i in (1, 2, 3)]
+        original = [prompt] + [dict(type="image", data=p["image_url"]["url"].split(",")[1]) for p in views]
+        request = dict(model=rua_local.MODEL, stream=True, tools=["stub"], messages=[
+            dict(role="system", content="test"), dict(role="user", content=[
+                prompt, dict(type="text", text="caption"), *views])])
+        reduced = rua_context.variant(request, original, "no_tools")
+        self.assertNotIn("tools", reduced)
+        self.assertEqual(reduced["messages"], request["messages"])
+        task = rua_context.variant(request, original, "task")
+        self.assertNotIn("tools", task)
+        self.assertEqual(task["messages"], [dict(role="user", content=[prompt, *views])])
+        self.assertEqual(request["tools"], ["stub"])
+        self.assertEqual(len(request["messages"]), 2)
+        with self.assertRaises(ValueError):
+            rua_context.variant(request, [prompt, *reversed(original[1:])], "task")
+
+    def test_control_never_repairs_model_output(self):
+        probe = dict(frame=0, final=True)
+        reply = dict(text='{"op":"stop","frame":0,"instruction":""}', finish="stop")
+        self.assertEqual(rua_context.classify(reply, probe), "stop")
+        self.assertEqual(rua_context.classify(dict(reply, finish="length"), probe), "truncated")
+        self.assertEqual(rua_context.classify(dict(reply, text="<tool_call>skill</tool_call>"), probe), "invalid")
+        self.assertEqual(rua_context.classify(dict(reply, text=json.dumps(
+            dict(frame=0, op="execute", instruction="lift"))), probe), "invalid_terminal")
+
     def test_visible_cards_and_cpu_offload(self):
         for count, offloaded in [(1, 50), (2, 26), (3, 0)]:
             layout = rua_local.gpu_layout(count)
