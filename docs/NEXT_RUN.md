@@ -10,7 +10,9 @@ B01 从同一初态新开两局，纯 π0.5 与 GPT → π0.5 分别在第 457�
 
 Phase 1 已收尾。Phase 2 先前因额度中断的 B01 仍记为未知，本次新局从复位开始。原始事件和图像保存在实验机。已确认本轮仿真与私有 core 全部退出。[闭环结果与审计](../experiments/phase2/brain-loop.md)
 
-下一步核验平台 VLA 网关停止交接，准备 RUA-R1 推理服务与同协议回放。两种决策模型在 π0.5 上均通过接入验收后，可先开这一列的配对。Ora 官方 ABC 需要 CUDA 13 环境，接入 RoboTwin 还需标定共同本体的坐标和夹爪。四组正式样本仍为 0。[Phase 2 开跑顺序](../experiments/phase2/README.md#开跑顺序)
+已完成四帧 GPT 只读决策回放和两项 XR 推理中断诊断。网关在 CPU 测试设备上交接成功。π0.5 的 32 行动作都要保留，调用 XR 客户端时显式设置 `skip_first_step=False`。实际运动期间的 VLA 交接还需要在可协商的控制通道上验证。[同帧回放](../experiments/phase2/decision-probes.md) · [取消与交接](../experiments/phase2/robotwin-pi05.md#xr-推理中断与网关交接--2026-12-30)
+
+两种决策模型在 π0.5 上均通过接入验收后，可先开这一列的配对。Ora 官方 ABC 需要 CUDA 13 环境，接入 RoboTwin 还需标定共同本体的坐标和夹爪。四组正式样本仍为 0。[Phase 2 开跑顺序](../experiments/phase2/README.md#开跑顺序)
 
 以下是此前队列的历史操作记录。新版本为私有平台增加独立的交接终态采集，区分本地退出与外部停止。缺少原始证据时保持异常，不以新局代替旧局。
 
