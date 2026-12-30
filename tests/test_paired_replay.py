@@ -13,6 +13,7 @@ from unittest.mock import patch
 import numpy as np
 
 import cases
+from experiments.phase2 import decision_probe
 from experiments.phase2 import paired_replay as pair
 from experiments.phase2 import pi05_policy as policy
 from experiments.phase2 import replay_motion
@@ -329,6 +330,28 @@ class FixedRuns(unittest.TestCase):
         brain = self.brain_fixture(False)
         result = review.compare(task, brain, review.review(task), review.review(brain, self.root, 2))
         self.assertTrue(result["diagnostic_only"])
+
+    def test_replay_reconstructs_refused_input_without_motion_or_old_decisions(self):
+        source = self.brain_fixture(True)
+        out = self.root / "replay"
+        _, previous, items, record = decision_probe.prepare(
+            source, 1, out, objects=self.root, chunks=2, interrupted=True)
+        self.assertEqual(items, pair.read(source / "input-1.json")["content"])
+        self.assertEqual(previous["executed_rows"], 32)
+        self.assertFalse(record["final"])
+        self.assertEqual({p.name for p in out.iterdir()}, {"frame-1.json", "frame-1.npz", "probe.json"})
+        self.assertNotIn("objects_xyz_wxyz", items[0]["text"])
+        with self.assertRaises(FileExistsError):
+            decision_probe.prepare(source, 1, out, objects=self.root, chunks=2, interrupted=True)
+
+    def test_replay_fixed_early_success(self):
+        source = self.simulate("task", 3, succeeds=True)
+        _, previous, items, record = decision_probe.prepare(source, 2, self.root / "terminal")
+        self.assertTrue(record["final"])
+        self.assertEqual(previous["executed_rows"], 2)
+        self.assertIn("terminal observation", items[0]["text"])
+        with self.assertRaisesRegex(ValueError, "outside audited prefix"):
+            decision_probe.prepare(source, 3, self.root / "past-end")
 
     def test_budget_failure_only_shows_executed_prefix(self):
         brain = self.brain_fixture(True)
