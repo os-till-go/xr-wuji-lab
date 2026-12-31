@@ -403,6 +403,15 @@ class FixedRuns(unittest.TestCase):
         self.assertTrue(summary["result"]["native_success"])
         self.assertEqual(summary["reason"], "done")
         self.assertEqual(w.position, values[2, 0])
+        path = self.root / "series.csv"
+        feedback.export_trajectories(hold, fresh, path)
+        records = path.read_text().splitlines()
+        self.assertEqual(len(records), 1 + 32 + 11)
+        self.assertTrue(records[32].startswith("hold,672,"))
+        self.assertTrue(records[-1].startswith("replan,651,"))
+        self.assertTrue(records[-1].endswith(",True"))
+        with self.assertRaises(FileExistsError):
+            feedback.export_trajectories(hold, fresh, path)
         with self.assertRaisesRegex(ValueError, "wrong placement input"):
             feedback.audit(fresh, branch, original, hold=hold, prediction=dict(prediction, frame="offline.npz"))
         log = fresh / "placement.jsonl"

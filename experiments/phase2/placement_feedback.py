@@ -1,5 +1,6 @@
 """B01 row 648 feedback experiment. Dispatch only audited, frozen policy outputs."""
 import argparse
+import csv
 from itertools import islice
 import json
 import os
@@ -142,6 +143,33 @@ def simulate(folder, source, branch, original, **options):
         worker.close()
 
 
+def trajectory(folder):
+    """Export row-end diagnostics relative to the same fixed green-block position."""
+    mid = read(folder / f"frame-{MID}.json")
+    green = mid["objects_xyz_wxyz"]["block2"]
+    with (folder / "actions.jsonl").open() as actions, (folder / "placement.jsonl").open() as contacts:
+        for action in map(json.loads, actions):
+            state = action["env"]
+            for _ in action["checks"]:
+                sample = json.loads(next(contacts))
+            if sample["step"] != state["physics_step"] or sample["row"] != state["steps"]:
+                raise ValueError("misaligned placement trajectory")
+            yield dict(mode=folder.name, row=sample["row"], physics=sample["step"],
+                       left_command=round(sample["command"][0], 6),
+                       left_measured=round(action["left_open"], 6),
+                       blue_y_minus_green_at_648_mm=round(1000 * (sample["xyz"][1] - green[1]), 6),
+                       blue_z_minus_green_at_648_mm=round(1000 * (sample["xyz"][2] - green[2]), 6),
+                       table_loaded=sample["table_impulse"] > 0, native_success=state["success"])
+
+
+def export_trajectories(hold, replan, path):
+    rows = [row for folder in (hold, replan) for row in trajectory(folder)]
+    with path.open("x", newline="", encoding="utf8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(rows[0]), lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("source", "objects", "previous", "finished", "root"):
@@ -149,7 +177,10 @@ def main():
     parser.add_argument("--mode", choices=("reference", "hold", "predict", "replan"), required=True)
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--sim-write", action="store_true")
+    parser.add_argument("--out-csv", type=Path, help="export both audited trajectories in replan read-only mode")
     args = parser.parse_args()
+    if args.out_csv and (args.mode != "replan" or args.sim_write):
+        parser.error("export requires a read-only replan audit")
     if args.sim_write and args.mode not in ("hold", "replan"):
         parser.error("only hold and replan can simulate")
     if bool(args.checkpoint) != (args.mode == "predict"):
@@ -177,6 +208,8 @@ def main():
         probe.write_json(folder / "feedback.json", result)
     elif read(folder / "feedback.json") != result:
         raise ValueError("saved feedback result changed")
+    if args.out_csv:
+        export_trajectories(hold, folder, args.out_csv)
     print(json.dumps(result, allow_nan=False))
 
 

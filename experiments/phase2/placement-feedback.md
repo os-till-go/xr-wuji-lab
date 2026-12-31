@@ -56,6 +56,9 @@ run_feedback_branch hold
 predict_feedback
 run_feedback_branch replan
 predict_feedback
+CUDA_VISIBLE_DEVICES="" "$ROBOTWIN_PYTHON" "${args[@]}" --mode replan --out-csv "$OUT/trajectory.csv"
 ```
 
 第一次 `predict_feedback` 写入原观测、只换图像、只换状态、完整新观测和新观测复算共五份预测。第二次逐个重算并核对，已有文件只读。仿真不加载模型，使用预先复算的输出。重规划分支在使用新预测前必须复现原计划组第 648 行的真实输入。两支各自保存 `feedback.json`，第 20、21、22 帧依次对应第 640、648 行和该支的停止边界。此前未拆分的原文组第 21 帧对应第 672 行。两个目录的帧号不能直接对齐。
+
+CSV 按动作行末取样，提前达标不补行。蓝块 y、z 均减去第 648 行绿块相应的固定坐标，供两条轨迹比较。绿块只在观测边界有位置记录，不能从这个差值还原任一物理步的原生判定。受力列指行末桌面冲量是否为正。原生成功列使用实际裁判记录。
