@@ -71,12 +71,13 @@ def write_json(path, data):
         json.dump(data, stream, allow_nan=False, indent=2)
 
 
-def execute_chunk(worker, actions, rows, stop, journal, *, measure_left=False):
+def execute_chunk(worker, actions, rows, stop, journal, *, measure_left=False, start=0):
     """Use the native qpos/TOPP path, with a stop boundary before every row."""
     from experiments.phase2.pi05_policy import validate_actions
 
     actions = validate_actions(actions)
-    if type(rows) is not int or not 1 <= rows <= len(actions):
+    if (type(start) is not int or type(rows) is not int or start < 0
+            or not 1 <= rows <= len(actions) - start):
         raise ValueError("invalid row count")
     env = worker.env
     scene = env.scene
@@ -99,7 +100,7 @@ def execute_chunk(worker, actions, rows, stop, journal, *, measure_left=False):
     env.scene = CountedScene()
     env.check_success = checked
     try:
-        for row, action in enumerate(actions[:rows]):
+        for row, action in enumerate(actions[start:start + rows]):
             before = worker.env_state()
             if stop() or before["done"]:
                 break

@@ -18,3 +18,44 @@
 模拟器每行都刷新三路图像。本轮把第 648 行原有的刷新保存下来，不加一次渲染。离线核对每个视角中绿块和蓝块的可见像素，并用相机参数估算蓝块中心沿 y 移动 1 mm 对应的像素位移。分割、相机参数、真值坐标和接触仅供审计，不进入策略。
 
 π0.5 只接收三路 RGB、14 维原生状态和任务原文。用同一个种子在 CPU 上交叉组合第 640、648 行的图像与状态，比较各自前 24 行的关节与夹爪预测。两份跨时刻的组合只做离线分析，禁止派发。核实原文预测和新预测可重复。图像变化包括手腕和机械臂运动。重新预测也重置了动作序列的起点，不能把仿真差异全部归于视觉，或将预测变化解释为看清了亚毫米误差。
+
+## 复现
+
+沿用[前一轮的环境和私有记录](finish-recovery.md#复现)。`PREVIOUS` 是第 640 行检查点目录，`FINISHED` 是含 `task`、`control-task.json` 和 `finish.sha256` 的接续目录。每次仿真单独选择空闲的 `FREE_GPU`。中断时可在新分支的目录写入 STOP，旧目录和停止标记不得覆盖。原图、分割和模型回执只留在实验机。
+
+```bash
+set -eu
+umask 077
+mkdir -p runs
+OUT=$(mktemp -d "$PWD/runs/feedback-XXXXXXXX")
+(cd "$PREVIOUS" && sha256sum -c --quiet checkpoint.sha256 controls.sha256 success.sha256 motion.sha256)
+(cd "$FINISHED" && sha256sum -c --quiet finish.sha256)
+export HF_HUB_OFFLINE=1 JAX_PLATFORMS=cpu OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 MKL_NUM_THREADS=4
+args=(-m experiments.phase2.placement_feedback --source "$LONG_B" --objects "$OBJECTS"
+      --previous "$PREVIOUS" --finished "$FINISHED" --root "$OUT")
+check_idle_gpu() {
+  local pids free
+  pids=$(nvidia-smi -i "$FREE_GPU" --query-compute-apps=pid --format=csv,noheader)
+  free=$(nvidia-smi -i "$FREE_GPU" --query-gpu=memory.free --format=csv,noheader,nounits)
+  test -z "$pids" && test "$free" -gt 22000
+}
+run_feedback_branch() {
+  check_idle_gpu
+  sleep 10
+  check_idle_gpu
+  CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="$FREE_GPU" nice -n 14 \
+    "$ROBOTWIN_PYTHON" "${args[@]}" --mode "$1" --sim-write
+  CUDA_VISIBLE_DEVICES="" "$ROBOTWIN_PYTHON" "${args[@]}" --mode "$1"
+}
+predict_feedback() {
+  CUDA_VISIBLE_DEVICES="" PYTHONPATH="${OPENPI_OVERLAY:-}" nice -n 14 \
+    "$OPENPI_PYTHON" "${args[@]}" --mode predict --checkpoint "$PI_CHECKPOINT"
+}
+CUDA_VISIBLE_DEVICES="" "$ROBOTWIN_PYTHON" "${args[@]}" --mode reference
+run_feedback_branch hold
+predict_feedback
+run_feedback_branch replan
+predict_feedback
+```
+
+第一次 `predict_feedback` 写入原观测、只换图像、只换状态、完整新观测和新观测复算共五份预测。第二次逐个重算并核对，已有文件只读。仿真不加载模型，使用预先复算的输出。重规划分支在使用新预测前必须复现原计划组第 648 行的真实输入。两支各自保存 `feedback.json`，第 20、21、22 帧依次对应第 640、648 行和该支的停止边界。此前未拆分的原文组第 21 帧对应第 672 行。两个目录的帧号不能直接对齐。

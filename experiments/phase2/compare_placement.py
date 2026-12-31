@@ -7,9 +7,9 @@ from experiments.phase2 import finish_recovery as finish, pi05_policy as policy
 from experiments.phase2.paired_replay import read
 
 
-def first_block(folder):
-    """Summarize just the audited first block, including an early native stop."""
-    frame = read(folder / f"frame-{finish.FORK + 1}.json")
+def first_block(folder, *, end_frame=finish.FORK + 1):
+    """Summarize the audited placement window, including an early native stop."""
+    frame = read(folder / f"frame-{end_frame}.json")
     end = frame["env"]
     events = dict(table_contact=None, table_load=None, both_open=None, released_on_table=None)
     load_y = None

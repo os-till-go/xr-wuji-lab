@@ -19,6 +19,7 @@ from experiments.phase2 import decision_probe
 from experiments.phase2 import finish_recovery as finish
 from experiments.phase2 import paired_replay as pair
 from experiments.phase2 import pi05_policy as policy
+from experiments.phase2 import placement_feedback as feedback
 from experiments.phase2 import recovery
 from experiments.phase2 import replay_motion
 from experiments.phase2 import robotwin_probe as probe
@@ -340,6 +341,84 @@ class FixedRuns(unittest.TestCase):
                                  control=dict(control, images={"head": "other"}))
         self.assertEqual(worker.rows, 640)
         self.assertEqual((folder / "actions.jsonl").stat().st_size, 0)
+
+    def test_midblock_observation_preserves_every_action_and_stops_immediately_on_success(self):
+        worker, original, args, _, old = self.finish_fixture()
+        source, branch = self.root / "task", args.reset
+
+        def prepare(w):
+            env = w.env
+            for i, key in enumerate(probe.OBJECTS["B01"], 1):
+                getattr(env, key).actor = SimpleNamespace(per_scene_id=i)
+            env.robot = SimpleNamespace(get_left_gripper_val=lambda: 0., get_right_gripper_val=lambda: 0.)
+            labels = np.zeros((240, 320, 4), np.uint32)
+            labels[1:5, 1:5, 1] = 3
+            camera = SimpleNamespace(get_picture=lambda channel: labels)
+            env.cameras = SimpleNamespace(left_camera=camera, right_camera=camera,
+                                          static_camera_list=[camera], static_camera_name=["head_camera"],
+                                          get_config=lambda: {k: dict(intrinsic_cv=np.eye(3),
+                                                                       extrinsic_cv=np.eye(4)) for k in probe.CAMERAS})
+            def take(action, action_type):
+                w.take_action(action, action_type)
+                if w.rows > 640:
+                    env.last_plan = dict(ok=[True, True])
+
+            env.take_action = take
+
+        prepare(worker)
+        values = np.asarray(old["actions"], np.float32)
+        values[:, 0] = np.arange(32) / 32.
+        old.update(actions=values.tolist(), action_sha256=probe.digest(values))
+        probe.write_json(original / "reply-20.json", old)
+        with finish.record_placement(worker, original), (original / "actions.jsonl").open("x") as journal:
+            probe.execute_chunk(worker, values, 32, lambda: False, journal, measure_left=True)
+        probe.capture(worker, self.spec, original, 21)
+
+        hold = self.root / "hold"
+        hold.mkdir()
+        baseline = Worker(self.spec)
+        prepare(baseline)
+        with patch.object(baseline, "observation", wraps=baseline.observation) as observe, patch("time.sleep"):
+            feedback.run(baseline, source, branch, original, hold, lambda: False)
+            self.assertEqual(observe.call_count, 673)
+        summary = feedback.audit(hold, branch, original)
+        self.assertEqual(summary["rows_executed"], [8, 24])
+        self.assertEqual(summary["views"]["21"]["head"]["block3"]["pixels"], 16)
+        self.assertEqual((hold / "actions.jsonl").read_bytes(), (original / "actions.jsonl").read_bytes())
+        self.assertEqual((hold / "placement.jsonl").read_bytes(), (original / "placement.jsonl").read_bytes())
+
+        fresh = self.root / "replan"
+        fresh.mkdir()
+        w = Worker(self.spec)
+        prepare(w)
+        w.env.check_success = lambda: w.steps == 651
+        w.env_state = lambda: dict(self.spec, steps=w.rows, physics_step=w.steps,
+                                   success=w.steps >= 651, done=w.steps >= 651)
+        prediction = dict(old, frame="frame-21.npz")
+        with patch("time.sleep"):
+            feedback.run(w, source, branch, original, fresh, lambda: False, hold=hold, prediction=prediction)
+        summary = feedback.audit(fresh, branch, original, hold=hold, prediction=prediction)
+        self.assertEqual(summary["rows_executed"], [8, 3])
+        self.assertEqual(w.rows, 651)
+        self.assertTrue(summary["result"]["native_success"])
+        self.assertEqual(summary["reason"], "done")
+        self.assertEqual(w.position, values[2, 0])
+        with self.assertRaisesRegex(ValueError, "wrong placement input"):
+            feedback.audit(fresh, branch, original, hold=hold, prediction=dict(prediction, frame="offline.npz"))
+        log = fresh / "placement.jsonl"
+        entries = list(map(json.loads, log.read_text().splitlines()))
+        entries[2]["xyz"][0] = 1.
+        log.write_text("".join(json.dumps(s) + "\n" for s in entries))
+        with self.assertRaisesRegex(ValueError, "shared prefix"):
+            feedback.audit(fresh, branch, original, hold=hold, prediction=prediction)
+
+    def test_action_window_cannot_overrun_or_silently_skip_a_row(self):
+        w = Worker(self.spec)
+        values = np.zeros((32, 14), dtype=float)
+        for start, count in ((-1, 20), (8, 25), (1, 32), (8, 0), (True, 24)):
+            with self.subTest(start=start, count=count), self.assertRaisesRegex(ValueError, "invalid row count"):
+                probe.execute_chunk(w, values, count, lambda: False, io.StringIO(), start=start)
+        self.assertEqual(w.rows, 0)
 
     def test_placement_contrast_requires_audited_instruction_and_stops_at_672(self):
         worker, folder, args, fork, control = self.finish_fixture()

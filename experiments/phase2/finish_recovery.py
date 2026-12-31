@@ -100,7 +100,7 @@ def record_placement(worker, folder):
 
         env.check_success = observed
         try:
-            yield
+            yield log
         finally:
             env.check_success = judge
 

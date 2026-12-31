@@ -8,13 +8,14 @@ from experiments.phase2.brain import content, decision, verify_feedback, verify_
 from experiments.phase2.pi05_policy import verified_actions
 
 
-def trace(rows, before, after, reply):
+def trace(rows, before, after, reply, *, start=0, count=32):
     actions = verified_actions(reply)
-    if (not rows or len(rows) > 32 or len(rows) != after["steps"] - before["steps"]
-            or (len(rows) != 32 and not after["done"])):
+    if (type(start) is not int or type(count) is not int or start < 0 or not 1 <= count <= len(actions) - start
+            or not rows or len(rows) > count or len(rows) != after["steps"] - before["steps"]
+            or (len(rows) != count and not after["done"])):
         raise ValueError("unexpected dispatch count")
     state = before
-    for action, row in zip(actions.tolist(), rows):
+    for action, row in zip(actions[start:start + count].tolist(), rows):
         result = row["env"]
         checks = row["checks"]
         if (state["done"] or row["action"] != action or result["steps"] != state["steps"] + 1
