@@ -42,9 +42,10 @@ def audit(folder, source, mode, controls):
     return audit_suffix(folder, before, mode, FORK, CHUNKS, read(controls / f"{mode}-{42 + FORK}.json"))
 
 
-def audit_suffix(folder, before, mode, offset, chunks, control):
+def audit_suffix(folder, before, mode, offset, chunks, control, *, prompt=None):
     """Verify dispatch and feedback starting from a previously checked boundary."""
-    prompt = PROMPTS[mode]
+    if prompt is None:
+        prompt = PROMPTS[mode]
     if before["env"]["steps"] != offset * 32 or before["env"]["done"]:
         raise ValueError("invalid starting boundary")
     rows = [json.loads(s) for s in (folder / "actions.jsonl").read_text().splitlines()]

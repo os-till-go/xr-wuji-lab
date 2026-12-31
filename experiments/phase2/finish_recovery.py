@@ -9,13 +9,25 @@ import sys
 import time
 
 import cases
-from experiments.phase2 import paired_replay as pairs, pi05_policy as policy, recovery, robotwin_probe as probe
+from experiments.phase2 import audit_loop, paired_replay as pairs, pi05_policy as policy, recovery, robotwin_probe as probe
 from experiments.phase2.paired_replay import read
 
 FORK = recovery.FORK + recovery.CHUNKS
 SPEC = cases.select("B01")
 PROMPT = SPEC["instruction"]
 BUDGET = (SPEC["step_limit"] + 31) // 32 - FORK
+
+
+def placement_prompt(success, objects):
+    """Use one previously recorded instruction without exposing simulator coordinates."""
+    result = audit_loop.audit(success, objects, 38)
+    if (result["case"] != "B01" or not result["success"] or result["rows"] != 460
+            or result["chunks"] != 15 or result["stop"] != "done"):
+        raise ValueError("expected the previously verified B01 success")
+    prompt = read(success / "decision-14.json")["instruction"]
+    if not prompt.strip() or prompt == PROMPT:
+        raise ValueError("missing alternative placement instruction")
+    return prompt
 
 
 def verify_source(source, objects, previous, mode="task"):
@@ -137,10 +149,15 @@ def placement(folder, chunks):
                                                     for k, xyz in frame["objects_xyz_wxyz"].items()})
 
 
-def audit(folder, branch, control, mode="task"):
+def audit(folder, branch, control, mode="task", *, alternative=None):
     fork = verify_replay(folder, branch)
-    report = recovery.audit_suffix(folder, fork, mode, FORK, BUDGET, control)
-    if report["reason"] != "done":
+    if alternative is None:
+        report = recovery.audit_suffix(folder, fork, mode, FORK, BUDGET, control)
+    else:
+        if mode != "task":
+            raise ValueError("placement contrast requires the task branch")
+        report = recovery.audit_suffix(folder, fork, "place", FORK, 1, control, prompt=alternative)
+    if alternative is None and report["reason"] != "done":
         raise ValueError("missing native terminal state")
     report["placement"] = placement(folder, report["chunks"])
     report["max_measured"] = max(chunk["max_measured"] for chunk in report["chunks"])
@@ -150,7 +167,7 @@ def audit(folder, branch, control, mode="task"):
     return report
 
 
-def simulate(args, branch, control):
+def simulate(args, branch, control, alternative):
     root = Path(os.environ["ROBOTWIN_ROOT"]).resolve(strict=True)
     sys.path.insert(0, str(Path(cases.__file__).resolve().parent / "vendor/xr-harness/rap-runtime/src"))
     from rap.adapters.robotwin.worker import Env
@@ -168,10 +185,10 @@ def simulate(args, branch, control):
         fork = restore(worker, args.source, args.out, branch, stopped, args.mode)
         if stopped():
             raise InterruptedError("stopped before continuation")
-        args.device, args.rows, args.chunks = "cpu", 32, BUDGET
+        args.device, args.rows, args.chunks = "cpu", 32, 1 if alternative else BUDGET
         args.reset, args.fixed_prompt, args.brain_site = branch, None, None
         with record_placement(worker, args.out):
-            probe.run_policy(worker, SPEC, args.out, args, fork, recovery=(FORK, recovery.PROMPTS[args.mode]),
+            probe.run_policy(worker, SPEC, args.out, args, fork, recovery=(FORK, alternative or recovery.PROMPTS[args.mode]),
                              deadline=deadline, control=control)
     finally:
         worker.close()
@@ -182,19 +199,23 @@ def main():
     for name in ("source", "objects", "previous", "control"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--mode", default="task", choices=recovery.PROMPTS)
+    parser.add_argument("--placement-source", type=Path, help="use the successful B01 placement for one block only")
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--out", type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--sim-write", action="store_true")
     mode.add_argument("--predict-only", action="store_true", help="generate the independent frame 20 control on CPU")
     args = parser.parse_args()
+    if args.placement_source and args.mode != "task":
+        parser.error("--placement-source requires --mode task")
     args.source = args.source.resolve(strict=True)
     branch = verify_source(args.source, args.objects, args.previous.resolve(strict=True), args.mode)
+    alternative = placement_prompt(args.placement_source, args.objects) if args.placement_source else None
     if args.sim_write or args.predict_only:
         if not args.checkpoint:
             parser.error("a checkpoint is required for prediction")
         args.checkpoint = args.checkpoint.resolve(strict=True)
-    prompt = recovery.PROMPTS[args.mode]
+    prompt = alternative or recovery.PROMPTS[args.mode]
     if args.predict_only:
         model = policy.load(args.checkpoint, "cpu")
         control = policy.infer(model, branch / f"frame-{FORK}.npz", prompt, 42 + FORK)
@@ -208,8 +229,8 @@ def main():
     if control["device"] != "cpu" or not control["images"]:
         raise ValueError("invalid CPU control")
     if args.sim_write:
-        simulate(args, branch, control)
-    result = audit(args.out, branch, control, args.mode)
+        simulate(args, branch, control, alternative)
+    result = audit(args.out, branch, control, args.mode, alternative=alternative)
     if args.sim_write:
         probe.write_json(args.out / "finish.json", result)
     elif read(args.out / "finish.json") != result:

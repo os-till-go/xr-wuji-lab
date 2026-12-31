@@ -336,6 +336,31 @@ class FixedRuns(unittest.TestCase):
         self.assertEqual(worker.rows, 640)
         self.assertEqual((folder / "actions.jsonl").stat().st_size, 0)
 
+    def test_placement_contrast_requires_audited_instruction_and_stops_at_672(self):
+        worker, folder, args, fork, control = self.finish_fixture()
+        success = self.root / "success"
+        success.mkdir()
+        probe.write_json(success / "decision-14.json", dict(instruction="Place the blue block."))
+        with patch.object(finish.audit_loop, "audit", return_value=dict(
+                case="B01", rows=460, chunks=15, success=True, stop="done")) as check:
+            alternative = finish.placement_prompt(success, self.root)
+            check.return_value["success"] = False
+            with self.assertRaisesRegex(ValueError, "B01 success"):
+                finish.placement_prompt(success, self.root)
+        control = dict(control, prompt=alternative)
+        worker.env.block3.actor = object()
+        worker.env.robot = SimpleNamespace(get_left_gripper_val=lambda: 0., get_right_gripper_val=lambda: 0.)
+        args.chunks = 1
+        with patch.dict(os.environ, OPENPI_PYTHON="unused"), patch("select.select", return_value=([1], [], [])), \
+                patch("subprocess.Popen") as start, patch("time.sleep"), finish.record_placement(worker, folder):
+            child = start.return_value.__enter__.return_value
+            child.stdin, child.stdout, child.returncode = io.StringIO(), io.StringIO(json.dumps(control)), 0
+            probe.run_policy(worker, self.spec, folder, args, fork, recovery=(20, alternative), control=control)
+        report = finish.audit(folder, args.reset, control, alternative=alternative)
+        self.assertEqual((report["mode"], report["reason"], worker.rows), ("place", "probe_limit", 672))
+        with self.assertRaisesRegex(ValueError, "request or policy mismatch"):
+            finish.audit(folder, args.reset, control)
+
     def test_open_branch_step_limit_and_truncated_last_chunk(self):
         worker, folder, args, fork, control = self.finish_fixture("open")
         worker.env_state = lambda: dict(self.spec, steps=worker.rows, physics_step=worker.steps,
