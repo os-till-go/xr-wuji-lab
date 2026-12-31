@@ -13,6 +13,7 @@ from unittest.mock import patch
 import numpy as np
 
 import cases
+from experiments.phase2 import compare_placement
 from experiments.phase2 import compare_recovery
 from experiments.phase2 import decision_probe
 from experiments.phase2 import finish_recovery as finish
@@ -299,6 +300,10 @@ class FixedRuns(unittest.TestCase):
         self.assertEqual(result["placement"]["final_table_only_steps"], 2)
         self.assertEqual(result["placement"]["final_table_impulse"], 0.001)
         self.assertEqual(result["placement"]["physics_steps"], 3)
+        block = compare_placement.first_block(folder)
+        self.assertEqual(block["row"], 643)
+        self.assertTrue(block["native_success"])
+        self.assertIsNone(block["first"]["released_on_table"])
         probe.write_json(folder / "finish.json", result)
         probe.write_json(folder.parent / "control-task.json", control)
         out = self.root / "comparison.csv"
@@ -360,6 +365,60 @@ class FixedRuns(unittest.TestCase):
         self.assertEqual((report["mode"], report["reason"], worker.rows), ("place", "probe_limit", 672))
         with self.assertRaisesRegex(ValueError, "request or policy mismatch"):
             finish.audit(folder, args.reset, control)
+
+    def test_placement_events_require_positive_impulse_and_open_commands_in_first_block(self):
+        frame = probe.capture(Worker(self.spec), self.spec, self.root, 21)
+        frame["env"].update(steps=672, physics_step=104)
+        frame["objects_xyz_wxyz"]["block3"][1] = -0.031
+        (self.root / "frame-21.json").write_text(json.dumps(frame))
+        samples = [dict(step=step, row=672, command=[openness, 1.], contacts=contacts, table_impulse=impulse)
+                   for step, openness, contacts, impulse in [
+                       (101, 0.1, ["table"], 0.),
+                       (102, 0.8, ["table"], 0.1),
+                       (103, 0.9, ["table", "finger"], 0.1),
+                       (104, 0.9, ["table"], 0.),
+                       (105, 0.9, ["table"], 0.1)]]
+        log = self.root / "placement.jsonl"
+        log.write_text("".join(json.dumps(s) + "\n" for s in samples))
+        block = compare_placement.first_block(self.root)
+        self.assertEqual(block["adjacent_abs_dy_mm"], [0., 31.])
+        events = block["first"]
+        self.assertEqual(events["table_contact"]["step"], 101)
+        self.assertEqual(events["table_load"]["step"], 102)
+        self.assertEqual(events["both_open"]["step"], 103)
+        self.assertIsNone(events["released_on_table"])
+        samples[3]["table_impulse"] = 0.1
+        log.write_text("".join(json.dumps(s) + "\n" for s in samples[:4]))
+        events = compare_placement.first_block(self.root)["first"]
+        self.assertEqual(events["released_on_table"], dict(row=672, step=104))
+        log.write_text(json.dumps(samples[0]))
+        with self.assertRaisesRegex(ValueError, "missing end"):
+            compare_placement.first_block(self.root)
+
+    def test_compare_placement_checks_both_processed_images_and_instruction_change(self):
+        for mode in ("task", "place"):
+            folder = self.root / mode
+            folder.mkdir()
+            probe.write_json(folder / "finish.json", {})
+            probe.write_json(self.root / f"control-{mode}.json", {})
+        reply = dict(images={"head": "same"}, token_sha256="original", seed=62,
+                     actions=np.zeros((32, 14)).tolist())
+        probe.write_json(self.root / "task/reply-20.json", reply)
+        path = self.root / "place/reply-20.json"
+        with patch.object(finish, "verify_source"), patch.object(finish, "placement_prompt", return_value="place"), \
+                patch.object(finish, "audit", return_value={}), patch.object(compare_placement, "first_block",
+                    return_value=dict(adjacent_abs_dy_mm=[10., 31.])):
+            args = (self.root,) * 5
+            for change in ({}, dict(token_sha256="place", images={"head": "different"})):
+                path.write_text(json.dumps(dict(reply, **change)))
+                with self.assertRaisesRegex(ValueError, "processed images"):
+                    compare_placement.compare(*args)
+            reply["token_sha256"] = "place"
+            reply["actions"][0][6] = 0.25
+            path.write_text(json.dumps(reply))
+            result = compare_placement.compare(*args)
+            self.assertEqual(result["prediction"]["gripper_max"], 0.25)
+            self.assertEqual(result["prediction"]["joint_max_rad"], 0.)
 
     def test_open_branch_step_limit_and_truncated_last_chunk(self):
         worker, folder, args, fork, control = self.finish_fixture("open")
