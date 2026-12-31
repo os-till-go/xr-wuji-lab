@@ -139,7 +139,7 @@ def fixed_plan(spec, mode, chunks):
     return (prompt,) * count
 
 
-def run_policy(worker, spec, folder, args, reset, *, recovery=None):
+def run_policy(worker, spec, folder, args, reset, *, recovery=None, deadline=None, control=None):
     """Stream one decision at a time to the only process allowed to produce joint commands."""
     import select
     import subprocess
@@ -162,8 +162,11 @@ def run_policy(worker, spec, folder, args, reset, *, recovery=None):
     stop = folder / "STOP"
     started = time.monotonic()
 
+    if deadline is None:
+        deadline = started + 1200
+
     def stopped():
-        return stop.exists() or time.monotonic() - started >= 1200
+        return stop.exists() or time.monotonic() >= deadline
 
     brain = None
     if args.brain_site:
@@ -215,6 +218,9 @@ def run_policy(worker, spec, folder, args, reset, *, recovery=None):
                 if (previous and previous["instruction"] != prompt
                         and reply["token_sha256"] == previous["token_sha256"]):
                     raise ValueError("token sequence unchanged after instruction update")
+                if turn == 0 and control is not None:
+                    from experiments.phase2.pi05_policy import verify_repeat
+                    verify_repeat(control, reply)
                 if recovery is None:
                     execute_chunk(worker, reply["actions"], args.rows, stopped, journal)
                 else:

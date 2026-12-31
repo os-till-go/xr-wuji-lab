@@ -14,6 +14,7 @@ import numpy as np
 
 import cases
 from experiments.phase2 import decision_probe
+from experiments.phase2 import finish_recovery as finish
 from experiments.phase2 import paired_replay as pair
 from experiments.phase2 import pi05_policy as policy
 from experiments.phase2 import recovery
@@ -202,19 +203,21 @@ class FixedRuns(unittest.TestCase):
             probe.run_policy(worker, self.spec, folder, args, reset)
         return folder
 
-    def test_reobserve_from_miss_and_reject_drift(self):
+    def recovery_run(self, mode):
         source = self.simulate("task", 15)
-        folder = self.root / "recovery"
-        folder.mkdir()
+        folder = self.root / "previous" / mode
+        folder.mkdir(parents=True)
+        controls = folder.parent / "controls"
+        controls.mkdir()
         worker = Worker(self.spec)
         fork = recovery.restore_miss(worker, source, folder, lambda: False)
         self.assertEqual(worker.rows, 448)
         args = SimpleNamespace(fixed_prompt=None, chunks=6, brain_site=None, rows=32,
                                reset=source, checkpoint="unused", device="cpu")
-        prompt = recovery.PROMPTS["recover"]
+        prompt = recovery.PROMPTS[mode]
         replies = [dict(pair.read(source / "reply-14.json"), frame=f"frame-{i}.npz",
                         prompt=prompt, seed=42 + i) for i in range(14, 20)]
-        probe.write_json(self.root / "recover-56.json", replies[0])
+        probe.write_json(controls / f"{mode}-56.json", replies[0])
         with patch.dict(os.environ, OPENPI_PYTHON="unused"), patch("select.select", return_value=([1], [], [])), \
                 patch("subprocess.Popen") as start, patch("time.sleep"):
             child = start.return_value.__enter__.return_value
@@ -224,9 +227,13 @@ class FixedRuns(unittest.TestCase):
                 probe.run_policy(worker, self.spec, folder, args, fork, recovery=(13, prompt))
             start.assert_not_called()
             probe.run_policy(worker, self.spec, folder, args, fork, recovery=(14, prompt))
+        return source, folder, controls, replies
+
+    def test_reobserve_from_miss_and_reject_drift(self):
+        source, folder, controls, replies = self.recovery_run("recover")
 
         def audit():
-            return recovery.audit(folder, source, "recover", self.root)
+            return recovery.audit(folder, source, "recover", controls)
 
         report = audit()
         self.assertEqual([c["row"] for c in report["chunks"]], list(range(480, 641, 32)))
@@ -237,7 +244,7 @@ class FixedRuns(unittest.TestCase):
         self.assertEqual(len(rows), 192)
         for path, bad in [
             (folder / "request-15.json", json.dumps(dict(pair.read(folder / "request-15.json"), frame="frame-14.npz"))),
-            (self.root / "recover-56.json", json.dumps(dict(replies[0], token_sha256="drift"))),
+            (controls / "recover-56.json", json.dumps(dict(replies[0], token_sha256="drift"))),
             (log, "\n".join(rows[:-1] + [json.dumps(dict(json.loads(rows[-1]), left_open=0.9))])),
             (log, "\n".join(rows + rows[:1])),
             (folder / "prefix.jsonl", "{}\n"),
@@ -248,6 +255,90 @@ class FixedRuns(unittest.TestCase):
             with self.subTest(path=path), self.assertRaises(ValueError):
                 audit()
             path.write_bytes(original)
+
+    def finish_fixture(self, mode="task"):
+        source, branch, controls, replies = self.recovery_run(mode)
+        report = recovery.audit(branch, source, mode, controls)
+        probe.write_json(branch / "recovery.json", report)
+        with patch.object(recovery, "validate_source"):
+            self.assertEqual(finish.verify_source(source, "objects", branch.parent, mode), branch)
+        worker = Worker(self.spec)
+        folder = self.root / "continuation"
+        folder.mkdir()
+        fork = finish.restore(worker, source, folder, branch, lambda: False, mode)
+        self.assertEqual(worker.rows, 640)
+        args = SimpleNamespace(fixed_prompt=None, chunks=finish.BUDGET, brain_site=None, rows=32,
+                               reset=branch, checkpoint="unused", device="cpu")
+        control = dict(replies[-1], frame="frame-20.npz", seed=62)
+        return worker, folder, args, fork, control
+
+    def test_finish_stops_on_first_success_and_audits_blue_contacts(self):
+        worker, folder, args, fork, control = self.finish_fixture()
+        env = worker.env
+        env.check_success = judge = lambda: worker.steps == 643
+        worker.env_state = lambda: dict(self.spec, steps=worker.rows, physics_step=worker.steps,
+                                        success=worker.steps >= 643, done=worker.steps >= 643)
+        env.block3.actor, env.table = object(), object()
+        env.robot = SimpleNamespace(get_left_gripper_val=lambda: 0., get_right_gripper_val=lambda: 0.)
+        env.scene.get_contacts = lambda: [SimpleNamespace(
+            bodies=[SimpleNamespace(entity=env.table), SimpleNamespace(entity=env.block3.actor)],
+            points=[SimpleNamespace(impulse=[0, 0, 0.001])] if worker.steps >= 642 else [])]
+        with patch.dict(os.environ, OPENPI_PYTHON="unused"), patch("select.select", return_value=([1], [], [])), \
+                patch("subprocess.Popen") as start, patch("time.sleep"), finish.record_placement(worker, folder):
+            child = start.return_value.__enter__.return_value
+            child.stdin, child.stdout, child.returncode = io.StringIO(), io.StringIO(json.dumps(control)), 0
+            probe.run_policy(worker, self.spec, folder, args, fork, recovery=(20, finish.PROMPT), control=control)
+        self.assertIs(env.check_success, judge)
+        self.assertEqual(worker.rows, 643)
+        result = finish.audit(folder, args.reset, control)
+        self.assertTrue(result["success"])
+        self.assertEqual(result["rows_added"], 3)
+        self.assertEqual(result["placement"]["final_table_steps"], 2)
+        self.assertEqual(result["placement"]["first_table_step"], 642)
+        self.assertEqual(result["placement"]["final_table_only_steps"], 2)
+        self.assertEqual(result["placement"]["final_table_impulse"], 0.001)
+        self.assertEqual(result["placement"]["physics_steps"], 3)
+        for filename in ("placement.jsonl", "replayed.jsonl", "actions.jsonl"):
+            path = folder / filename
+            saved = path.read_bytes()
+            path.write_bytes(saved + saved)
+            with self.subTest(filename=filename), self.assertRaises(ValueError):
+                finish.audit(folder, args.reset, control)
+            path.write_bytes(saved)
+
+    def test_abort_before_new_actions_if_cpu_prediction_changed(self):
+        worker, folder, args, fork, control = self.finish_fixture()
+        with patch.dict(os.environ, OPENPI_PYTHON="unused"), patch("select.select", return_value=([1], [], [])), \
+                patch("subprocess.Popen") as start:
+            child = start.return_value.__enter__.return_value
+            child.stdin, child.stdout, child.returncode = io.StringIO(), io.StringIO(json.dumps(control)), 0
+            with self.assertRaisesRegex(ValueError, "prediction drift"):
+                probe.run_policy(worker, self.spec, folder, args, fork, recovery=(20, finish.PROMPT),
+                                 control=dict(control, images={"head": "other"}))
+        self.assertEqual(worker.rows, 640)
+        self.assertEqual((folder / "actions.jsonl").stat().st_size, 0)
+
+    def test_open_branch_step_limit_and_truncated_last_chunk(self):
+        worker, folder, args, fork, control = self.finish_fixture("open")
+        worker.env_state = lambda: dict(self.spec, steps=worker.rows, physics_step=worker.steps,
+                                        success=False, done=worker.rows == 1200)
+        worker.env.block3.actor = object()
+        worker.env.robot = SimpleNamespace(get_left_gripper_val=lambda: 0., get_right_gripper_val=lambda: 0.)
+        stream = io.StringIO("".join(json.dumps(dict(control, frame=f"frame-{i}.npz", seed=42+i)) + "\n"
+                                    for i in range(20, 38)))
+        with patch.dict(os.environ, OPENPI_PYTHON="unused"), patch("select.select", return_value=([1], [], [])), \
+                patch("subprocess.Popen") as start, patch("time.sleep"), finish.record_placement(worker, folder):
+            child = start.return_value.__enter__.return_value
+            child.stdin, child.stdout, child.returncode = io.StringIO(), stream, 0
+            probe.run_policy(worker, self.spec, folder, args, fork, recovery=(20, recovery.PROMPTS["open"]),
+                             control=control)
+        result = finish.audit(folder, args.reset, control, "open")
+        self.assertFalse(result["success"])
+        self.assertEqual(result["rows_added"], 560)
+        self.assertEqual([c["row"] for c in result["chunks"][-2:]], [1184, 1200])
+        self.assertIsNone(result["placement"]["first_table_step"])
+        with self.assertRaisesRegex(ValueError, "request or policy mismatch"):
+            finish.audit(folder, args.reset, control, "recover")
 
     def test_original_task_replanned_until_early_success(self):
         folder = self.simulate("task", 3, succeeds=True)

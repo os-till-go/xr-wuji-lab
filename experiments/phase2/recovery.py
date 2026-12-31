@@ -9,6 +9,7 @@ import time
 import cases
 from experiments.phase2 import audit_loop, paired_replay, pi05_policy, reopen_probe, robotwin_probe
 from experiments.phase2.paired_replay import read
+from experiments.phase2.pi05_policy import verify_repeat
 from experiments.phase2.replay_miss import FORK, restore_miss
 
 CHUNKS = 6
@@ -28,16 +29,7 @@ def validate_source(source, objects):
         raise ValueError("expected the frozen B01 missed grasp")
 
 
-def verify_repeat(reference, reply):
-    for prediction in (reference, reply):
-        pi05_policy.verified_actions(prediction)
-    if any(reference[k] != reply[k] for k in (
-            "frame", "prompt", "seed", "device", "images", "token_sha256", "action_sha256")):
-        raise ValueError("prediction drift at the recovery fork")
-
-
 def audit(folder, source, mode, controls):
-    prompt = PROMPTS[mode]
     with (source / "actions.jsonl").open() as original, (folder / "prefix.jsonl").open() as prefix:
         for _ in range(FORK * 32):
             if json.loads(next(prefix)) != json.loads(next(original)):
@@ -47,9 +39,17 @@ def audit(folder, source, mode, controls):
     for i in range(FORK + 1):
         before = read(folder / f"frame-{i}.json")
         paired_replay.verify_frame(read(source / f"frame-{i}.json"), before)
+    return audit_suffix(folder, before, mode, FORK, CHUNKS, read(controls / f"{mode}-{42 + FORK}.json"))
+
+
+def audit_suffix(folder, before, mode, offset, chunks, control):
+    """Verify dispatch and feedback starting from a previously checked boundary."""
+    prompt = PROMPTS[mode]
+    if before["env"]["steps"] != offset * 32 or before["env"]["done"]:
+        raise ValueError("invalid starting boundary")
     rows = [json.loads(s) for s in (folder / "actions.jsonl").read_text().splitlines()]
     stats = []
-    for index in range(FORK, FORK + CHUNKS):
+    for index in range(offset, offset + chunks):
         if before["env"]["done"]:
             break
         frame = folder / f"frame-{index}.npz"
@@ -60,14 +60,14 @@ def audit(folder, source, mode, controls):
                 or reply["device"] != "cpu" or not reply["images"]):
             raise ValueError("request or policy mismatch")
         paired_replay.checked_actions(reply, index, prompt)
-        if index == FORK:
-            verify_repeat(read(controls / f"{mode}-{42 + index}.json"), reply)
+        if index == offset:
+            verify_repeat(control, reply)
         after = read(folder / f"frame-{index + 1}.json")
         a, b = before["env"], after["env"]
         if (after["case"] != "B01" or any(b[k] != a[k] for k in ("task", "seed", "instruction", "step_limit"))
-                or b["done"] != (b["success"] or b["steps"] >= b["step_limit"])):
+                or b["steps"] > b["step_limit"] or b["done"] != (b["success"] or b["steps"] == b["step_limit"])):
             raise ValueError("case or terminal state mismatch")
-        part = rows[a["steps"] - FORK * 32:b["steps"] - FORK * 32]
+        part = rows[a["steps"] - offset * 32:b["steps"] - offset * 32]
         audit_loop.trace(part, a, b, reply)
         observed = [r["left_open"] for r in part]
         if any(not 0 <= v <= 1 for v in observed) or observed[-1] != after["measured"]["left"]["gripper"]:
@@ -78,12 +78,12 @@ def audit(folder, source, mode, controls):
                           objects=paired_replay.distances(after)))
         before = after
     end = before["env"]
-    pi05_policy.observation(folder / f"frame-{FORK + len(stats)}.npz", prompt)
+    pi05_policy.observation(folder / f"frame-{offset + len(stats)}.npz", prompt)
     terminal = read(folder / "terminal.json")
     reason = "done" if end["done"] else "probe_limit"
     if (terminal["state"] != end or terminal["policy_exited"] is not True or read(folder / "STOP")["cause"] != reason
-            or len(rows) != end["steps"] - FORK * 32
-            or any(len(list(folder.glob(f"frame-*.{ext}"))) != FORK + len(stats) + 1 for ext in ("json", "npz"))
+            or len(rows) != end["steps"] - offset * 32
+            or any(len(list(folder.glob(f"frame-*.{ext}"))) != offset + len(stats) + 1 for ext in ("json", "npz"))
             or any(len(list(folder.glob(f"{key}-*.json"))) != len(stats) for key in ("request", "reply"))):
         raise ValueError("unverified stop or extra actions")
     return dict(diagnostic_only=True, mode=mode, chunks=stats, success=end["success"], reason=reason,

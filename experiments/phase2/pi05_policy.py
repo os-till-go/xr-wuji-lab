@@ -81,6 +81,14 @@ def verified_actions(reply):
     raise ValueError("action digest mismatch")
 
 
+def verify_repeat(reference, reply):
+    for prediction in (reference, reply):
+        verified_actions(prediction)
+    if any(reference[k] != reply[k] for k in (
+            "frame", "prompt", "seed", "device", "images", "token_sha256", "action_sha256")):
+        raise ValueError("prediction drift at the recovery fork")
+
+
 def load(folder, device):
     from openpi.policies.policy_config import create_trained_policy
 
