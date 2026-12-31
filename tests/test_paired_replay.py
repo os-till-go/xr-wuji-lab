@@ -13,6 +13,7 @@ from unittest.mock import patch
 import numpy as np
 
 import cases
+from experiments.phase2 import compare_recovery
 from experiments.phase2 import decision_probe
 from experiments.phase2 import finish_recovery as finish
 from experiments.phase2 import paired_replay as pair
@@ -263,8 +264,8 @@ class FixedRuns(unittest.TestCase):
         with patch.object(recovery, "validate_source"):
             self.assertEqual(finish.verify_source(source, "objects", branch.parent, mode), branch)
         worker = Worker(self.spec)
-        folder = self.root / "continuation"
-        folder.mkdir()
+        folder = self.root / "continuation" / mode
+        folder.mkdir(parents=True)
         fork = finish.restore(worker, source, folder, branch, lambda: False, mode)
         self.assertEqual(worker.rows, 640)
         args = SimpleNamespace(fixed_prompt=None, chunks=finish.BUDGET, brain_site=None, rows=32,
@@ -298,6 +299,23 @@ class FixedRuns(unittest.TestCase):
         self.assertEqual(result["placement"]["final_table_only_steps"], 2)
         self.assertEqual(result["placement"]["final_table_impulse"], 0.001)
         self.assertEqual(result["placement"]["physics_steps"], 3)
+        probe.write_json(folder / "finish.json", result)
+        probe.write_json(folder.parent / "control-task.json", control)
+        out = self.root / "comparison.csv"
+        with patch.object(recovery, "validate_source"), patch.dict(recovery.PROMPTS, {"task": finish.PROMPT},
+                clear=True), patch.object(policy, "infer", return_value=control) as predict:
+            params = (self.root / "task", "objects", args.reset.parent, folder.parent)
+            summary, = compare_recovery.compare(*params, out, model="mock")
+            predict.assert_called_once_with("mock", folder / "frame-20.npz", finish.PROMPT, 62)
+            self.assertEqual(summary["first_half_open"], 449)
+            self.assertEqual(summary["rows_executed"], 195)
+            self.assertEqual(summary["repeated_predictions"], 1)
+            rows = out.read_text().splitlines()
+            self.assertEqual([int(s.split(",")[1]) for s in rows[1:]], [*range(448, 641, 32), 643])
+            predict.return_value = dict(control, seed=63)
+            with self.assertRaisesRegex(ValueError, "prediction drift"):
+                compare_recovery.compare(*params, self.root / "drift.csv", model="mock")
+            self.assertFalse((self.root / "drift.csv").exists())
         for filename in ("placement.jsonl", "replayed.jsonl", "actions.jsonl"):
             path = folder / filename
             saved = path.read_bytes()

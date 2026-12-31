@@ -59,3 +59,14 @@ CUDA_VISIBLE_DEVICES="" "$ROBOTWIN_PYTHON" "${args[@]}" --out "$OUT/$MODE"
 ```
 
 最后一条命令只读复算。新目录中的 `prefix.jsonl`、`replayed.jsonl`、`actions.jsonl` 分别记录 1 至 448、449 至 640 和第 641 行开始的动作。`placement.jsonl` 仅含新动作对应的物理步，`finish.json` 保存审计汇总。
+
+三份 `finish.json` 齐全后比较。校验第 448 行共同状态、每支第 640 行前缀以及停止记录，逐帧用 CPU 重算新请求。任一预测不一致时不导出数据。可省略 `--checkpoint`，改用仿真解释器仅核对已有记录。
+
+```bash
+CUDA_VISIBLE_DEVICES="" PYTHONPATH="${OPENPI_OVERLAY:-}" nice -n 14 \
+  "$OPENPI_PYTHON" -m experiments.phase2.compare_recovery \
+  --source "$LONG_B" --objects "$OBJECTS" --previous "$PREVIOUS" \
+  --root "$OUT" --checkpoint "$PI_CHECKPOINT" --out "$OUT/boundaries.csv"
+```
+
+CSV 中每行对应一个观测边界。蓝块高度变化和平面位移均相对第 448 行。终端输出的首次开爪和最大开度使用第 449 行起的每行动作末读数，包含第 640 行之前的部分。
