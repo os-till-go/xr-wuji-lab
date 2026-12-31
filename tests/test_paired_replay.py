@@ -378,10 +378,15 @@ class FixedRuns(unittest.TestCase):
                        (103, 0.9, ["table", "finger"], 0.1),
                        (104, 0.9, ["table"], 0.),
                        (105, 0.9, ["table"], 0.1)]]
+        for sample, y in zip(samples, [-0.029, -0.032, -0.030, -0.031, -0.03]):
+            sample["xyz"] = [0., y, 0.]
         log = self.root / "placement.jsonl"
         log.write_text("".join(json.dumps(s) + "\n" for s in samples))
         block = compare_placement.first_block(self.root)
         self.assertEqual(block["adjacent_abs_dy_mm"], [0., 31.])
+        self.assertEqual(block["physics_added"], 4)
+        self.assertEqual(block["blue_y_at_load_mm"], -32.)
+        self.assertAlmostEqual(block["blue_y_change_after_load_mm"], 1.)
         events = block["first"]
         self.assertEqual(events["table_contact"]["step"], 101)
         self.assertEqual(events["table_load"]["step"], 102)
@@ -439,6 +444,7 @@ class FixedRuns(unittest.TestCase):
         self.assertEqual(result["rows_added"], 560)
         self.assertEqual([c["row"] for c in result["chunks"][-2:]], [1184, 1200])
         self.assertIsNone(result["placement"]["first_table_step"])
+        self.assertIsNone(compare_placement.first_block(folder)["blue_y_change_after_load_mm"])
         with self.assertRaisesRegex(ValueError, "request or policy mismatch"):
             finish.audit(folder, args.reset, control, "recover")
 

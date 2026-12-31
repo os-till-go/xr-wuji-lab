@@ -12,10 +12,13 @@ def first_block(folder):
     frame = read(folder / f"frame-{finish.FORK + 1}.json")
     end = frame["env"]
     events = dict(table_contact=None, table_load=None, both_open=None, released_on_table=None)
+    load_y = None
     with (folder / "placement.jsonl").open() as stream:
-        for sample in map(json.loads, stream):
+        for steps, sample in enumerate(map(json.loads, stream), 1):
             loaded = sample["table_impulse"] > 0
             opened = min(sample["command"]) > 0.8
+            if loaded and load_y is None:
+                load_y = sample["xyz"][1]
             for key, seen in (
                 ("table_contact", "table" in sample["contacts"]),
                 ("table_load", loaded),
@@ -29,11 +32,13 @@ def first_block(folder):
         else:
             raise ValueError("missing end of first placement block")
     red, green, blue = (frame["objects_xyz_wxyz"][f"block{i}"] for i in (1, 2, 3))
-    return dict(row=end["steps"], physics=end["physics_step"], native_success=end["success"],
+    return dict(row=end["steps"], physics=end["physics_step"], physics_added=steps, native_success=end["success"],
                 first=events, command=sample["command"],
                 measured=[frame["measured"][side]["gripper"] for side in ("left", "right")],
                 adjacent_dx_mm=[1000 * (green[0] - red[0]), 1000 * (blue[0] - green[0])],
                 adjacent_abs_dy_mm=[1000 * abs(green[1] - red[1]), 1000 * abs(blue[1] - green[1])],
+                blue_y_at_load_mm=None if load_y is None else 1000 * load_y,
+                blue_y_change_after_load_mm=None if load_y is None else 1000 * (blue[1] - load_y),
                 blue_xyz_mm=[1000 * x for x in blue[:3]])
 
 
