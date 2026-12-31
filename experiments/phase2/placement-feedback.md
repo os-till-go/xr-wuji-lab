@@ -19,6 +19,12 @@
 
 π0.5 只接收三路 RGB、14 维原生状态和任务原文。用同一个种子在 CPU 上交叉组合第 640、648 行的图像与状态，比较各自前 24 行的关节与夹爪预测。两份跨时刻的组合只做离线分析，禁止派发。核实原文预测和新预测可重复。图像变化包括手腕和机械臂运动。重新预测也重置了动作序列的起点，不能把仿真差异全部归于视觉，或将预测变化解释为看清了亚毫米误差。
 
+## 首帧未取到的记录
+
+12 月 31 日 18:23:02（北京时间），GPU 3 在间隔 10 秒的两次检查中均为空闲，随后启动原计划组。18:23:18 同卡出现另一个计算进程。模拟器在首次读取左腕相机时报告 `RuntimeError: cannot create buffer` 并退出。未保存任何观测帧，执行 0 行，无法据此判断策略成败。此前也有同样的[首帧错误](recovery.md#队列中断与重启后复核)，这次观察到的显存变化不足以单独确定原因。
+
+实验机私有目录 `feedback1` 保留空分支、原始日志和退出记录。`failure.sha256` 的 SHA-256 为 `97ed6b933f30b726a3d405f0b4bea0b8f2ad51b6c060d95cf69f31a19d271f2d`。重试改用独立目录，启动前连续观察空卡至少 60 秒，运行时如有其他计算进程进入，只请求本分支停止。模型、分支条件与判据不变。
+
 ## 复现
 
 沿用[前一轮的环境和私有记录](finish-recovery.md#复现)。`PREVIOUS` 是第 640 行检查点目录，`FINISHED` 是含 `task`、`control-task.json` 和 `finish.sha256` 的接续目录。每次仿真单独选择空闲的 `FREE_GPU`。中断时可在新分支的目录写入 STOP，旧目录和停止标记不得覆盖。原图、分割和模型回执只留在实验机。
@@ -40,9 +46,12 @@ check_idle_gpu() {
   test -z "$pids" && test "$free" -gt 22000
 }
 run_feedback_branch() {
+  local check
   check_idle_gpu
-  sleep 10
-  check_idle_gpu
+  for ((check=0; check<12; check++)); do
+    sleep 5
+    check_idle_gpu
+  done
   CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="$FREE_GPU" nice -n 14 \
     "$ROBOTWIN_PYTHON" "${args[@]}" --mode "$1" --sim-write
   CUDA_VISIBLE_DEVICES="" "$ROBOTWIN_PYTHON" "${args[@]}" --mode "$1"
