@@ -2,6 +2,8 @@
 
 用 XR-Harness 验证机器人任务调度和结果判断，复用 HexaShell 的几何、FR3 运动学与灵巧手仿真工具。当前仿真主任务为 **抓取三色方块并按红、绿、蓝从左到右排序**，第二项为双罐入盒。真机抓瓶保留为后续路线。
 
+**[当前分支 · 抓空恢复试验](experiments/grasp-recovery/README.md)**　固定 π0.5，先用历史轨迹检查是否会打断自救，再对照一次局部恢复能否救回整局。方案已批准，尚未开跑，与 Phase 2 四组对照分开计分。
+
 **从 [分类抓取实验单](docs/SORTING.md) 开始。** 默认 B01，RoboTwin 的 `blocks_ranking_rgb / demo_randomized / 100000`。先验证初态、关节和末端动作，再用 XR Brain 跑完整任务。
 
 **[Phase 1 末轮验收](docs/reports/phase1-acceptance-20261229.md)**　B01 连续执行 3 个动作，9 张回执图像逐张匹配。C01 在派发前因参数不兼容中止。本轮两局均未达标，独立运动中断验证通过。[旧 B02](docs/NEXT_RUN.md) 缺少停止终态，仍保留 HOLD，禁止重发或清除 STOP。
