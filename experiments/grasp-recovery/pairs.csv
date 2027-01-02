@@ -1,0 +1,5 @@
+pair,task,config,seed,first,second,step_limit,instruction
+S1,blocks_ranking_rgb,demo_randomized,200101,A,B,1200,"Position red block first, followed by green block, and end with blue block in a row from left to right."
+C1,place_cans_plasticbox,demo_randomized,200101,B,A,800,Use dual arm to pick and place cans into plasticbox
+S2,blocks_ranking_rgb,demo_randomized,200102,B,A,1200,"Position red block first, followed by green block, and end with blue block in a row from left to right."
+C2,place_cans_plasticbox,demo_randomized,200102,A,B,800,Use dual arm to pick and place cans into plasticbox
