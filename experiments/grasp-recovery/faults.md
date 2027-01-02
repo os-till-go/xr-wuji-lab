@@ -48,3 +48,37 @@ CUDA_VISIBLE_DEVICES="$FREE_GPU" nice -n 15 "$ROBOTWIN_PYTHON" \
 ```
 
 本机与仿真服务器各通过 6 项条件性适配测试。独立合成样例执行了 32 + 4 行前缀，故障边界的 B 组用本局已见开爪锚点接手，再交还给原指令策略。两组故障后的首次预测均使用种子 42，首次干预前轨迹匹配。另一合成样例改变故障点关节速度，执行器在前缀末拒绝交还，两组均不可能据此得到成功。服务器 CPU 核验清单 SHA-256 为 `8d76f14e117e6c115ebd717e69827a4626a085879192ab939810d07f7b92f08f`。真实故障场景的初态与故障边界仍须在运行时验证。[定向测试](../../tests/test_grasp_faults.py) · [接续独立计分](../grasp_recovery/fault_score.py)
+
+## 两个任务的开发环境复现
+
+1 月 2 日在 GPU 0 用独立开发种子 73123、episode 3、`demo_clean` 核对了两项任务的初始化和原生 `qpos` 回放。每个任务独立复位三次。每次由相同初始命令生成两行固定的小幅双臂关节移动，双爪保持打开。三条路径分别是锁定版的官方 `build_task_args` 加 `replay_steps`、同一锁定版加本实验的 Worker 和逐行捕获、现场原有 `rt_eval/RoboTwin` 加同一适配器。共 6 次复位、12 行动作、990 个物理步。这项检查未调用策略或训练模型。[官方回放实现](https://github.com/RUCKBReasoning/RoboRecover/blob/1b5f9a37417e737a35431e7d4f093fecec308a57/overlays/RoboTwin/script/robotwin_handoff.py)
+
+| 单次结果 | 排序，三条路径 | 双罐，三条路径 |
+|---|---|---|
+| 动作行数、物理步数、仿真频率 | 2 行、165 步、250 Hz | 2 行、165 步、250 Hz |
+| TOPP 第 1 行采样数（左、右） | 79、67，均成功 | 79、67，均成功 |
+| TOPP 第 2 行采样数（左、右） | 86、70，均成功 | 86、70，均成功 |
+| 首末三路 RGB、原生状态、实测双臂和物体位姿 | 同任务三条路径完全相同 | 同任务三条路径完全相同 |
+| 首末 PhysX packed 字节、物体速度、关节位置速度、根姿态、关节驱动和双爪命令 | 同任务三条路径完全相同 | 同任务三条路径完全相同 |
+| 已执行两行命令、规划回执、逐物理步裁判和时钟 | 同任务三条路径完全相同 | 同任务三条路径完全相同 |
+
+官方 `qpos` 路径逐行调用原生 `take_action`。原生内部每个物理步会更新渲染和判定；发布的 `replay_steps` 不额外在每行读取三路 RGB。实验适配器还要在动作行之间调用 `get_obs`、核对时钟并留存画面。上述对照在这两行测得同样的物理状态和结果。现场与发布版源码存在差异，长前缀或者持续接触是否还能完全复现，要在相应故障边界重新比对。
+
+已为条件性首发准备私有目录 `grasp-fault-runtime-OkDLaTKZ`。其中的 RoboTwin 是锁定提交的独立 checkout，24 个发布 overlay 文件经官方清单复核。唯一的采集改动在原生 `take_action` 的 TOPP 分支完成之后，把已有的左右臂成功标志和样本数写进 `last_plan` 供执行端读取。删除这一行即可逐字节还原发布文件，其余 23 个 overlay 文件均与发布摘要一致。运行时保留 MPLib 的双臂 TOPP，将 `ROBOTWIN_SKIP_CUROBO_PLANNER` 置为 1。两个任务用到的机器人、罐和盒模型及所需目录元数据共 658 个文件，均从已部署资产复制并按源文件摘要复核。第一次加载发现缺少原版在导入时读取的物体目录索引，实际执行了 0 行；已保留日志、补齐索引并重新独立复位。
+
+私有目录还保留 6 份动作记录、首末原图及物理快照、核验程序和汇总。读入其中的 `fault-env.sh` 可设置上文条件性命令所需的 `ROBOTWIN_ROOT`、`RELEASE`、`FAULT_LAB` 及规划环境，切换到 `"$FAULT_LAB"` 后运行。该目录的适配器对应提交 `f664889`。正式八局的环境和计时单独冻结。开发 smoke 期间 GPU 1 继续用于正式队列。
+
+| 清单 / 输出 | SHA-256 |
+|---|---|
+| 运行时与适配器 45 条清单 `runtime.sha256` | `b671a3d122e41b79616ab44e4db98c3a1a9f9a2b4e24f5bcfd255754321aba53` |
+| 61 条开发检查证据 `smoke.sha256` | `44a01ab5fc91391544b96932334e6658f1133207e0b49ae50d96b6c40b8e29d4` |
+| 资产清单 `assets.sha256` | `f978d988f5245d6f07d5d49ec638543ed3b85fe05bc08311ce2e76a59260539c` |
+| 六次开发检查的数值对照 `comparison.json` | `84a427b0d6331d720c24bae7bac5169d7c767fefa1e6bf769fc685c32fd47b66` |
+
+```bash
+cd "$FAULT_RUNTIME"
+sha256sum -c --quiet runtime.sha256 smoke.sha256
+(cd RoboTwin && sha256sum -c --quiet ../assets.sha256)
+source ./fault-env.sh
+cd "$FAULT_LAB"
+```
