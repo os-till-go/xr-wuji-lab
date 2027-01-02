@@ -12,6 +12,8 @@
 
 **[B01 抓空后的连续仿真](experiments/phase2/finish-recovery.md)**　三种指令都跑到 1,200 行，均未达标。任务原文分支重新开爪、抓起并放稳了蓝块。第 640 行单独改用历史成功局的放置指令后，第 672 行绿蓝前后差从 30.812 mm 缩到 30.470 mm，仍未满足小于 30 mm 的要求。
 
+在同一 B01 放置过程中，第 648 行用原文重新预测一次，绿蓝前后差从 30.812 mm 缩到 30.218 mm。重规划组在第 666 行释放蓝块，最终仍超限 0.218 mm。[落桌前重观测的结果与图表](experiments/phase2/placement-feedback.md)
+
 **[无工具决策与抓空回放](experiments/phase2/tool-free.md)**　GPT 与 RUA-R1 各 4/4 次返回合规 JSON。物体离桌后只有 GPT 停止。B01 抓空后两条指令分别推进 32 行，左夹爪均未重新张开。[三种指令的抓空与放置对照](experiments/phase2/recovery.md)
 
 **[语言选物与纯策略对照](experiments/phase2/language-controls.md)**　纯 π0.5 在 B01 第 457 行达标，C01 跑满 800 行未达标。冻结动作回放复现了双罐和盒子在第 207 行突移。两项各一个初态，已完成起始选物与途中改令对照。
