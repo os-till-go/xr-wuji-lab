@@ -141,6 +141,62 @@ class Restaging(unittest.TestCase):
                 self.ex.restage(frame, side="left", staging=self.start, target="blue", journal=self.log)
         self.assertEqual(self.worker.rows, 32)
 
+    def test_measured_route_respects_height_passive_arm_and_missing_rows(self):
+        trail = {}
+        for i in range(25):
+            self.worker.native[0] = 0.026 * i
+            self.worker.native[6] = 1. if i == 0 else 0.
+            trail[i] = {side: self.worker.state(side)["arm"] for side in probe.SIDES}
+        frame = dict(self.start, env=dict(self.start["env"], steps=24), measured=trail[24],
+                     native=self.worker.native.tolist())
+        values, count, selected = skill.plan(frame, "left", self.start, trail)
+        self.assertEqual(selected[:3], [24] * 3)
+        self.assertEqual(selected[-3:], [0] * 3)
+        self.assertEqual(count, len(selected))
+        self.assertLessEqual(count, 32)
+        self.assertTrue(np.array_equal(values[:count, 0], [trail[r]["left"]["joints_pos"][0] for r in selected]))
+        self.assertTrue(np.array_equal(values[:count, 7:], np.tile(frame["native"][7:], (count, 1))))
+        del trail[12]
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            skill.plan(frame, "left", self.start, trail)
+        trail[12] = trail[13]
+        for row in range(7, 17):
+            trail[row]["right"]["joints_pos"][2] = 0.4
+        with self.assertRaisesRegex(ValueError, "no continuous"):
+            skill.plan(frame, "left", self.start, trail)
+        for row in range(7, 17):
+            trail[row]["right"]["joints_pos"][2] = 0.
+            trail[row]["left"]["end_pose"][2] -= 0.04
+        with self.assertRaisesRegex(ValueError, "no continuous"):
+            skill.plan(frame, "left", self.start, trail)
+
+    def test_stop_before_dispatch(self):
+        self.ex.stopped = lambda: True
+        with self.assertRaisesRegex(InterruptedError, "before dispatch"):
+            self.ex.policy(self.start, "frame-0.npz", self.reply(0, 42), 32, self.log)
+        self.assertEqual(self.worker.rows, 0)
+        self.assertEqual([json.loads(s)["event"] for s in self.ex.events.read_text().splitlines()],
+                         ["acquired", "stopped_before_dispatch"])
+
+    def test_stop_after_complete_native_return(self):
+        self.ex.stopped = lambda: self.worker.rows >= 32
+        with self.assertRaisesRegex(InterruptedError, "after completed"):
+            self.ex.policy(self.start, "frame-0.npz", self.reply(0, 42), 32, self.log)
+        events = [json.loads(s) for s in self.ex.events.read_text().splitlines()]
+        self.assertEqual([v["event"] for v in events], ["acquired", "intent", "receipt", "stopped_after_receipt"])
+        self.assertEqual(events[-2]["rows"], 32)
+        self.assertEqual(self.ex.state, "stopped")
+
+    def test_stop_between_intent_and_first_native_row(self):
+        def cancel(*args, **kwargs):
+            self.ex.stopped = lambda: True
+        with patch.object(probe, "execute_chunk", side_effect=cancel):
+            with self.assertRaisesRegex(InterruptedError, "before first"):
+                self.ex.policy(self.start, "frame-0.npz", self.reply(0, 42), 32, self.log)
+        self.assertEqual(self.worker.rows, 0)
+        self.assertEqual([json.loads(s)["event"] for s in self.ex.events.read_text().splitlines()],
+                         ["acquired", "intent", "cancelled_before_first_row"])
+
     def test_partial_dispatch_and_stop(self):
         def stopped():
             return self.worker.rows >= 4

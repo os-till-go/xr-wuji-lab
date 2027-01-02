@@ -58,6 +58,33 @@ class Pilot(unittest.TestCase):
             self.assertEqual(report["costs"]["A"]["successes"], 0)
             self.assertEqual(report["costs"]["B"]["total_s"], 1)
 
+    def test_failed_and_unclosed_attempts_keep_costs_even_without_complete_json(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            a = root / "S1/A"
+            b = root / "S1/B"
+            a.mkdir(parents=True)
+            b.mkdir()
+            outcome = dict(pair="S1", arm="A", status="unknown_receipt", policy_requests=1,
+                           manual_resets=0, start_ns=0, end_ns=2*10**9)
+            probe.write_json(a / "outcome.json", outcome)
+            for name in ("actions.jsonl", "monitor.jsonl", "executor.jsonl"):
+                (a / name).write_text('{"partial":')
+            probe.write_json(b / "attempt.json", dict(start_ns=b.stat().st_mtime_ns))
+            report = score.cohort(root, clips=True)
+            self.assertEqual(report["costs"]["A"]["total_s"], 2)
+            self.assertEqual(report["costs"]["B"]["attempts"], 1)
+            self.assertEqual(report["costs"]["B"]["unclosed"], 1)
+            self.assertEqual(report["net_rescues"], None)
+
+    def test_supplement_asymmetry_is_a_preintervention_difference(self):
+        env = dict(task="test", seed=0, steps=0, physics_step=0, done=False, success=False)
+        frame = dict(case="test", native=[], rgb={}, objects_xyz_wxyz={}, measured={}, env=env)
+        info = dict(success=False, intervention=None, intake_frame=frame, supplement_records=[], policy_inputs=[])
+        a = (info, {0: (0, frame)}, [], [])
+        b = (dict(info, supplement_records=[dict(row=0, rgb={})]), a[1], [], [])
+        self.assertEqual(score.common_prefix(a,b), ("supplementary_observation", 0))
+
 
 if __name__ == "__main__":
     unittest.main()

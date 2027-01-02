@@ -63,34 +63,34 @@ def exercise_inputs(folder):
 class ReplayedExecutor(skill.Executor):
     """Development-only bridge from a physically replayed and audited historical prefix."""
 
-    def __init__(self, worker, out, branch, continued, stopped):
+    def __init__(self, worker, out, branch, continued, stopped, *, fork=FORK):
         super().__init__(worker, out, finish.PROMPT, stopped)
         if self.state != "unverified_prefix":
             raise ValueError("expected the historical fork")
         finish.verify_replay(out, branch)
-        frames = [read(out / f"frame-{i}.json") for i in range(FORK + 1)]
+        frames = [read(out / f"frame-{i}.json") for i in range(fork + 1)]
         rows = [json.loads(line) for line in (out / "extended.jsonl").read_text().splitlines()]
-        for i in range(finish.FORK, FORK):
+        for i in range(finish.FORK, fork):
             pairs.verify_frame(read(continued / f"frame-{i+1}.json"), frames[i+1])
             reply = read(continued / f"reply-{i}.json")
             pairs.checked_actions(reply, i, recovery.PROMPTS["recover"])
             pos = 32 * (i - finish.FORK)
             audit_loop.trace(rows[pos:pos + 32], frames[i]["env"], frames[i+1]["env"], reply)
-        if (len(rows) != 32 * (FORK - finish.FORK)
+        if (len(rows) != 32 * (fork - finish.FORK)
                 or skill.boundary(rows[-1]["env"]) != self._current or
                 skill.boundary(frames[-1]["env"]) != self._current):
             raise ValueError("live boundary does not match completed dispatch")
         self._observed = {f["env"]["steps"]: skill.fingerprint(f) for f in frames[:-1]}
         self._last_op = "policy"
-        self._seed = 42 + FORK
+        self._seed = 42 + fork
         self.state = "policy"
         self._event("verified_development_prefix", row=frames[-1]["env"]["steps"], previous_prompt="recover",
                     physics=frames[-1]["env"]["physics_step"])
 
 
-def predictions(folder, checkpoint, deadline):
-    requests = [dict(frame=str(folder / f"frame-{i}.npz"), prompt=finish.PROMPT, seed=42 + FORK)
-                for i in (FORK, FORK + 1)]
+def predictions(folder, checkpoint, deadline, *, fork=FORK):
+    requests = [dict(frame=str(folder / f"frame-{i}.npz"), prompt=finish.PROMPT, seed=42 + fork)
+                for i in (fork, fork + 1)]
     cmd = [os.environ["OPENPI_PYTHON"], "-m", "experiments.phase2.pi05_policy",
            "--pipe", "--checkpoint", str(checkpoint), "--device", "cpu"]
     env = dict(os.environ, CUDA_VISIBLE_DEVICES="", PYTHONPATH=os.environ["OPENPI_OVERLAY"])

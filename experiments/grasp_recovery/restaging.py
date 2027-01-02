@@ -9,6 +9,7 @@ import time
 
 import numpy as np
 
+from experiments.grasp_recovery import route
 from experiments.phase2 import pi05_policy, robotwin_probe as probe
 
 
@@ -43,7 +44,7 @@ def arm(frame, side):
     return joints, xyz, opening
 
 
-def skill_actions(frame, side, staging):
+def endpoints(frame, side, staging):
     if side not in probe.SIDES:
         raise ValueError("unknown active arm")
     offset = 0 if side == "left" else 7
@@ -52,8 +53,14 @@ def skill_actions(frame, side, staging):
     native = np.array(frame["native"], dtype=float)
     if (native.shape != (14,) or not np.isfinite(native).all()
             or not 0 <= native[offset + 6] <= CLOSED or opening > CLOSED
-            or anchor_open < OPEN or staging["native"][offset + 6] < OPEN
-            or np.max(abs(current - goal)) > MAX_ANGLE or np.linalg.norm(xyz - anchor_xyz) > MAX_TRAVEL
+            or anchor_open < OPEN or staging["native"][offset + 6] < OPEN):
+        raise ValueError("gripper state outside the observed empty-to-open envelope")
+    return native, offset, current, xyz, goal, anchor_xyz
+
+
+def skill_actions(frame, side, staging):
+    native, offset, current, xyz, goal, anchor_xyz = endpoints(frame, side, staging)
+    if (np.max(abs(current - goal)) > MAX_ANGLE or np.linalg.norm(xyz - anchor_xyz) > MAX_TRAVEL
             or anchor_xyz[2] < xyz[2] - 0.01):
         raise ValueError("restaging outside the verified local open-pose envelope")
     actions = np.tile(native, (32, 1))
@@ -64,14 +71,53 @@ def skill_actions(frame, side, staging):
     return actions
 
 
+def plan(frame, side, staging, trail):
+    native, offset, current, xyz, goal, anchor_xyz = endpoints(frame, side, staging)
+    if (np.max(abs(current - goal)) <= MAX_ANGLE and np.linalg.norm(xyz - anchor_xyz) <= MAX_TRAVEL
+            and anchor_xyz[2] >= xyz[2] - 0.01):
+        return skill_actions(frame, side, staging), SKILL_ROWS, None
+    first, last = staging["env"]["steps"], frame["env"]["steps"]
+    if trail.get(first) != staging["measured"] or trail.get(last) != frame["measured"]:
+        raise ValueError("missing witnessed route endpoints")
+    path = route.path(trail, side, first, last)
+    selected = [last] * route.OPEN_ROWS + path.rows[1:] + [first] * route.SETTLE_ROWS
+    actions = np.tile(native, (32, 1))
+    for i, row in enumerate(selected):
+        actions[i, offset:offset+6] = trail[row][side]["joints_pos"]
+        u = min(1., (i + 1) / route.OPEN_ROWS)
+        actions[i, offset+6] = native[offset+6] + u * (1. - native[offset+6])
+    return actions, len(selected), selected
+
+
+class PolicyJournal:
+    """Preserve the measured path that this episode actually traversed."""
+
+    def __init__(self, stream, worker, trail):
+        self.stream, self.worker, self.trail = stream, worker, trail
+
+    def write(self, line):
+        row = json.loads(line)
+        key = row["env"]["steps"]
+        if key in self.trail:
+            raise ValueError("duplicate measured policy row")
+        measured = {side: self.worker.state(side)["arm"] for side in probe.SIDES}
+        self.trail[key] = measured
+        row["measured"] = measured
+        self.stream.write(json.dumps(row, allow_nan=False) + "\n")
+
+    def flush(self):
+        self.stream.flush()
+
+
 class SkillJournal:
     """Persist active-arm feedback before allowing another native skill row."""
 
-    def __init__(self, journal, worker, side, frame, staging):
+    def __init__(self, journal, worker, side, frame, staging, route_points=None):
         self.stream = journal
         self.worker = worker
         self.side = side
         self.offset = 0 if side == "left" else 7
+        self.route_points = iter(route_points) if route_points is not None else None
         self.start = arm(frame, side)[1]
         self.floor = min(self.start[2], arm(staging, side)[1][2]) - TCP_TOL
 
@@ -84,8 +130,12 @@ class SkillJournal:
         joints, xyz, _ = arm({"measured": {self.side: measured}}, self.side)
         target = np.asarray(row["action"][self.offset:self.offset + 6])
         ok = row["plan"]["ok"][self.offset // 7]
-        if (not ok and np.max(abs(joints - target)) > JOINT_TOL
-                or xyz[2] < self.floor or np.linalg.norm(xyz - self.start) > MAX_TRAVEL + TCP_TOL):
+        if self.route_points is None:
+            outside = np.linalg.norm(xyz - self.start) > MAX_TRAVEL + TCP_TOL
+        else:
+            expected = np.asarray(next(self.route_points))
+            outside = np.linalg.norm(xyz - expected) > TCP_TOL or np.max(abs(joints - target)) > JOINT_TOL
+        if not ok and np.max(abs(joints - target)) > JOINT_TOL or xyz[2] < self.floor or outside:
             raise RuntimeError("local native path or planner outside restaging envelope")
 
     def flush(self):
@@ -113,6 +163,7 @@ class Executor:
         self.state = "policy" if state["steps"] == state["physics_step"] == 0 else "unverified_prefix"
         self._current = boundary(state)
         self._observed = {}
+        self.trail = {state["steps"]: {s: worker.state(s)["arm"] for s in probe.SIDES}}
         self._last_stamp = -1
         self._minimum_stamp = -1
         self._seed = 42
@@ -133,11 +184,17 @@ class Executor:
             raise RuntimeError("native writer busy")
         try:
             if self.stopped():
-                self.state = "stopped"
-                raise InterruptedError("episode stopped")
+                self._stop_before_dispatch()
+
             yield
         finally:
             self._mutex.release()
+
+    def _stop_before_dispatch(self):
+        if self.state != "stopped":
+            self._event("stopped_before_dispatch", row=self._current[-2], physics=self._current[-1])
+        self.state = "stopped"
+        raise InterruptedError("episode stopped before dispatch")
 
     def _check(self, frame):
         state = self.worker.env_state()
@@ -157,6 +214,8 @@ class Executor:
         state = self._check(frame)
         if type(rows) is not int or not 1 <= rows <= min(32, state["step_limit"] - state["steps"]):
             raise ValueError("native row budget exhausted")
+        if self.stopped():
+            self._stop_before_dispatch()
         self.state = "dispatching"
         before = time.time_ns()
         self._event("intent", operation=operation, requested=rows, row=state["steps"],
@@ -165,14 +224,22 @@ class Executor:
             probe.execute_chunk(self.worker, actions, rows, self.stopped, journal)
             end = self.worker.env_state()
             actual = end["steps"] - state["steps"]
+            stop_after = self.stopped()
+            if actual == 0 and end["physics_step"] == state["physics_step"] and stop_after:
+                self.state = "stopped"
+                self._event("cancelled_before_first_row", operation=operation, row=end["steps"],
+                            physics=end["physics_step"])
+                raise InterruptedError("episode stopped before first native row")
             if (actual < 1 or actual > rows or end["physics_step"] <= state["physics_step"]
-                    or actual != rows and not end["done"] or self.stopped()):
+                    or actual != rows and not end["done"]):
                 raise InterruptedError("incomplete native dispatch")
             result = dict(operation=operation, status="terminal" if end["done"] else "completed", rows=actual,
                           start_row=state["steps"], end_row=end["steps"], start_physics=state["physics_step"],
                           end_physics=end["physics_step"])
             self._event("receipt", **result)
         except BaseException:
+            if self.state == "stopped":
+                raise
             self.state = "unknown_receipt"
             self._event("unknown_receipt", operation=operation, start_row=state["steps"])
             raise
@@ -180,6 +247,10 @@ class Executor:
         self._last_stamp = frame["timestamp_ns"]
         self._minimum_stamp = max(self._last_stamp + 1, before)
         self._current = boundary(end)
+        if stop_after:
+            self.state = "stopped"
+            self._event("stopped_after_receipt", operation=operation, row=end["steps"], physics=end["physics_step"])
+            raise InterruptedError("episode stopped after completed native receipt")
         self.state = "terminal" if end["done"] else "await_handback" if operation == "restage" else "policy"
         return result
 
@@ -200,7 +271,8 @@ class Executor:
             if reply.get("input_id") != pi05_policy.observation_id(path, inputs):
                 raise ValueError("policy reply is bound to a different observation")
             actions = pi05_policy.verified_actions(reply)
-            result = self._dispatch("policy", frame, actions, rows, journal, input_file=path.name,
+            native_log = PolicyJournal(journal, self.worker, self.trail)
+            result = self._dispatch("policy", frame, actions, rows, native_log, input_file=path.name,
                                     seed=self._seed, action_sha256=reply["action_sha256"])
             self._observed[frame["env"]["steps"]] = fingerprint(frame)
             self._seed += 1
@@ -208,7 +280,7 @@ class Executor:
 
     def restage(self, frame, *, side, staging, target, journal):
         with self._exclusive():
-            if self.state != "policy" or self._last_op != "policy" or self._used:
+            if self.state != "policy" or self._last_op not in ("policy", "verified_fault_prefix") or self._used:
                 raise ValueError("restaging requires completed policy receipt and unused intervention")
             self._check(frame)
             self._timely(frame)
@@ -217,13 +289,15 @@ class Executor:
                     or anchor["steps"] >= frame["env"]["steps"] or staging["timestamp_ns"] >= frame["timestamp_ns"]
                     or fingerprint(staging) != self._observed.get(anchor["steps"])):
                 raise ValueError("unknown or stale staging pose")
-            actions = skill_actions(frame, side, staging)
-            if frame["env"]["step_limit"] - frame["env"]["steps"] < SKILL_ROWS:
+            actions, rows, selected = plan(frame, side, staging, self.trail)
+            if frame["env"]["step_limit"] - frame["env"]["steps"] < rows:
                 raise ValueError("insufficient rows for restaging")
             self._used = True
             self._goal = (side, staging, target)
-            native_log = SkillJournal(journal, self.worker, side, frame, staging)
-            return self._dispatch("restage", frame, actions, SKILL_ROWS, native_log, side=side, target=target,
+            route_points = None if selected is None else [self.trail[r][side]["end_pose"][:3] for r in selected]
+            native_log = SkillJournal(journal, self.worker, side, frame, staging, route_points)
+            return self._dispatch("restage", frame, actions, rows, native_log, side=side, target=target,
+                                  historical_rows=selected,
                                   anchor_row=anchor["steps"], discarded_policy_rows=True)
 
     def handback(self, fresh_frame, *, target_visible):

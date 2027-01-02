@@ -8,6 +8,7 @@ import multiprocessing
 import os
 from pathlib import Path
 import select
+import signal
 import subprocess
 import sys
 import time
@@ -95,7 +96,7 @@ def append(path, event):
         print(json.dumps(event, allow_nan=False), file=stream, flush=True)
 
 
-def episode(worker, spec, arm, folder, checkpoint, cost):
+def episode(worker, spec, arm, folder, checkpoint, cost, *, fault=None):
     from experiments.grasp_recovery.monitor import Monitor
 
     def capture(index):
@@ -105,11 +106,13 @@ def episode(worker, spec, arm, folder, checkpoint, cost):
     started = time.monotonic() - max(0, (time.time_ns() - first["timestamp_ns"]) / 1e9)
     deadline = started + 1200
     cost["first_observation_ns"] = first["timestamp_ns"]
+    probe.write_json(folder / "clock.json", dict(first_observation_ns=first["timestamp_ns"], window_s=1200))
     cases.verify_start(spec, first["env"])
     if worker.args["embodiment"] != ["aloha-agilex"] or first["env"]["instruction"] != spec["instruction"]:
         raise ValueError("incorrect reset")
     stopped = lambda: (folder / "STOP").exists() or time.monotonic() >= deadline
-    executor = restaging.Executor(worker, folder, spec["instruction"], stopped)
+    writer = fault.executor_type if fault is not None else restaging.Executor
+    executor = writer(worker, folder, spec["instruction"], stopped)
     env = dict(os.environ, HF_HUB_OFFLINE="1", OMP_NUM_THREADS="4", MKL_NUM_THREADS="4",
                OPENBLAS_NUM_THREADS="1", JAX_PLATFORMS="cpu", CUDA_VISIBLE_DEVICES="",
                PYTHONPATH=os.environ.get("OPENPI_OVERLAY", ""))
@@ -163,9 +166,11 @@ def episode(worker, spec, arm, folder, checkpoint, cost):
                 decision = monitor.observe(row=row, images=images, commands=commands, measured=measured,
                                            captured_ns=frame["timestamp_ns"], now_ns=time.time_ns(),
                                            receipt="complete", block_end=True)
-                if decision["state"] != "unknown" or sample:
+                missing_target = executor.state == "await_handback" and not monitor.visible(images, skill_target)
+                if sample or decision["state"] != "unknown" and not missing_target:
                     break
-                append(folder / "supplement.jsonl", dict(row=row, decision=decision, rgb=frame["rgb"]))
+                append(folder / "supplement.jsonl", dict(row=row, decision=decision, rgb=frame["rgb"],
+                                                         missing_handback_target=missing_target))
                 for source in (path, path.with_suffix(".json"), folder / f"detections-{path.stem}.json"):
                     if source.exists():
                         source.rename(source.with_stem(source.stem + "-first"))
@@ -176,13 +181,15 @@ def episode(worker, spec, arm, folder, checkpoint, cost):
             if executor.state == "await_handback":
                 # Both a new frame and visibility of the same target are required.
                 executor.handback(frame, target_visible=monitor.visible(images, skill_target))
-            actual = None
             start = journal.tell()
-            if arm == "B" and decision["eligible"] and skill_target is None:
+            actual = fault.advance(executor, frame, journal) if fault is not None else None
+            if actual is None and arm == "B" and decision["eligible"] and skill_target is None:
                 anchor = frames.get(decision["anchor_row"])
-                if anchor is not None and state["step_limit"] - row >= restaging.SKILL_ROWS:
+                if anchor is not None:
                     try:
-                        restaging.skill_actions(frame, decision["side"], anchor)
+                        _, needed, _ = restaging.plan(frame, decision["side"], anchor, executor.trail)
+                        if needed > state["step_limit"] - row:
+                            raise ValueError("insufficient remaining native rows")
                     except ValueError as exc:
                         append(folder / "withheld.jsonl", dict(row=row, reason=str(exc)))
                     else:
@@ -190,7 +197,7 @@ def episode(worker, spec, arm, folder, checkpoint, cost):
                                                   target=decision["target"], journal=journal)
                         skill_target = decision["target"]
                 else:
-                    append(folder / "withheld.jsonl", dict(row=row, reason="missing anchor or remaining rows"))
+                    append(folder / "withheld.jsonl", dict(row=row, reason="missing witnessed anchor"))
             if actual is None:
                 turn = cost["policy_requests"]
                 request = dict(frame=str(path), prompt=spec["instruction"], seed=42 + turn)
@@ -229,7 +236,7 @@ def main():
     child = multiprocessing.get_context("spawn").Process(target=run_attempt,
                     args=(spec, args.arm, folder, checkpoint, cost))
     child.start()
-    child.join()
+    cause = supervise(child, folder)
     if not (folder / "outcome.json").exists():
         # Native simulator exits and signals may bypass Python's finally blocks.
         events = folder / "executor.jsonl"
@@ -241,9 +248,12 @@ def main():
                 except (KeyError, ValueError):
                     pending = True
                     break
-                if kind in ("intent", "receipt", "unknown_receipt"):
-                    pending = kind != "receipt"
-        cost.update(status="unknown_receipt" if pending else "infrastructure_interruption",
+                if kind in ("intent", "receipt", "unknown_receipt", "cancelled_before_first_row"):
+                    pending = kind in ("intent", "unknown_receipt")
+        status = "timeout" if cause == "deadline" else "infrastructure_interruption"
+        if (folder / "clock.json").is_file():
+            cost["first_observation_ns"] = json.loads((folder / "clock.json").read_text())["first_observation_ns"]
+        cost.update(status="unknown_receipt" if pending else status, stop_cause=cause,
                     error=f"child exit {child.exitcode}", state=None, end_ns=time.time_ns(),
                     policy_requests=len(list(folder.glob("request-*.json"))))
         probe.write_json(folder / "outcome.json", cost)
@@ -251,7 +261,49 @@ def main():
         raise SystemExit(1)
 
 
+def supervise(child, folder):
+    # A hung native renderer or partial pipe response can block the simulation thread.
+    # Only the private session created by this child is eligible for termination.
+    setup_until = time.monotonic() + 600
+    task_until = None
+    stopping = None
+    cause = None
+    while child.is_alive():
+        child.join(timeout=1)
+        if not child.is_alive():
+            break
+        if task_until is None:
+            try:
+                clock = json.loads((folder / "clock.json").read_text())
+            except (FileNotFoundError, ValueError):
+                clock = None
+            if clock:
+                remaining = clock["window_s"] - (time.time_ns()-clock["first_observation_ns"])/1e9
+                task_until = time.monotonic() + remaining
+        if stopping is None:
+            expired = time.monotonic() >= (task_until if task_until is not None else setup_until)
+            queue_stop = (folder.parent.parent / "STOP").exists()
+            if expired or queue_stop or (folder / "STOP").exists():
+                cause = "deadline" if expired and task_until else "setup_timeout" if expired else "stop"
+                (folder / "STOP").touch()
+                stopping = time.monotonic()
+        elif time.monotonic() >= stopping + 10:
+            try:
+                if os.getpgid(child.pid) == child.pid:
+                    os.killpg(child.pid, signal.SIGTERM)
+                    child.join(5)
+                    if child.is_alive():
+                        os.killpg(child.pid, signal.SIGKILL)
+                else:
+                    child.terminate()
+            except ProcessLookupError:
+                pass
+            child.join()
+    return cause
+
+
 def run_attempt(spec, arm, folder, checkpoint, cost):
+    os.setsid()
     root = Path(os.environ["ROBOTWIN_ROOT"]).resolve(strict=True)
     sys.path.insert(0, str(ROOT / "vendor/xr-harness/rap-runtime/src"))
     from rap.adapters.robotwin.worker import Env
@@ -278,7 +330,16 @@ def run_attempt(spec, arm, folder, checkpoint, cost):
         end = worker.env_state() if worker is not None else None
         if worker is not None:
             worker.close()
-        cost.update(status=status, state=end, end_ns=time.time_ns())
+        end_ns = time.time_ns()
+        if "first_observation_ns" in cost and end_ns >= cost["first_observation_ns"] + 1200*10**9:
+            cost["stop_cause"] = "deadline"
+            if status in ("infrastructure_interruption", "stop"):
+                status = "timeout"
+        elif (folder / "STOP").exists():
+            cost["stop_cause"] = "stop"
+            if status == "infrastructure_interruption":
+                status = "stop"
+        cost.update(status=status, state=end, end_ns=end_ns)
         probe.write_json(folder / "outcome.json", cost)
     print(status, flush=True)
 
