@@ -48,6 +48,13 @@ def observation(frame, prompt):
     return dict(state=state, images=images, prompt=prompt)
 
 
+def observation_id(frame, data):
+    """Bind the actual model inputs to this episode's private observation path."""
+    identity = [str(frame.resolve()), digest(data["state"]),
+                *[digest(data["images"][name]) for name in CAMERAS]]
+    return hashlib.sha256(json.dumps(identity).encode("utf8")).hexdigest()
+
+
 def config_and_stats(folder):
     from openpi.models.pi0_config import Pi0Config
     from openpi.shared import normalize
@@ -118,13 +125,15 @@ def infer(policy, frame, prompt, seed):
     start = time.monotonic()
     policy._input_transform = trace
     try:
-        result = policy.infer(observation(frame, prompt), noise=noise)
+        data = observation(frame, prompt)
+        identity = observation_id(frame, data)
+        result = policy.infer(data, noise=noise)
     finally:
         policy._input_transform = original
     actions = validate_actions(result["actions"])
     if audit.get("prompt") != prompt:
         raise ValueError("instruction changed before encoding")
-    return dict(**audit, frame=frame.name, seed=seed, action_sha256=digest(actions),
+    return dict(**audit, frame=frame.name, input_id=identity, seed=seed, action_sha256=digest(actions),
                 actions=actions.tolist(), elapsed_s=time.monotonic() - start,
                 device=policy._pytorch_device, peak_cuda_bytes=torch.cuda.max_memory_allocated()
                 if policy._pytorch_device.startswith("cuda") else 0)

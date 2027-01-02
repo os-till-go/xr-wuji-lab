@@ -39,14 +39,14 @@ def policy_frame(obs):
     return frame
 
 
-def capture(worker, spec, folder, index):
+def capture(worker, spec, folder, index, *, object_names=None):
     obs = worker.observation()
     stamp = time.time_ns()
     frame = policy_frame(obs)
     rgb = {role: digest(obs["observation"][name]["rgb"]) for name, role in CAMERAS.items()}
     arms = {side: worker.state(side)["arm"] for side in SIDES}
     objects = {}
-    for name in OBJECTS[spec["case"]]:
+    for name in OBJECTS[spec["case"]] if object_names is None else object_names:
         pose = getattr(worker.env, name).get_pose()
         objects[name] = np.concatenate([pose.p, pose.q]).tolist()
     record = dict(timestamp_ns=stamp, case=spec["case"], env=worker.env_state(),
